@@ -1,63 +1,120 @@
 package com.ahmaddragon.wasllink
 
-import android.Manifest
+import android.accessibilityservice.AccessibilityService
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.content.IntentFilter
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraManager
+import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.Ringtone
 import android.media.RingtoneManager
-import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.StatFs
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.provider.AlarmClock
+import android.provider.MediaStore
 import android.provider.Settings
-import android.util.DisplayMetrics
+import android.speech.tts.TextToSpeech
+import android.util.Base64
+import android.view.KeyEvent
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.Locale
+import kotlin.math.sqrt
 
-class MainActivity : FlutterActivity() {
-
+class MainActivity : FlutterActivity(), SensorEventListener {
     private val CONTROL_CHANNEL = "com.ahmaddragon.wasllink/control"
     private val FRAME_CHANNEL = "com.ahmaddragon.wasllink/frames"
-    private val REQ_SCREEN_CAPTURE = 9001
-    private val REQ_NOTIF_PERM = 9002
+    private val EVENT_CHANNEL = "com.ahmaddragon.wasllink/events"
+    private val REQ_MEDIA_PROJECTION = 9001
 
-    private var pendingCaptureResult: MethodChannel.Result? = null
+    private var pendingProjectionResult: MethodChannel.Result? = null
+    private var tts: TextToSpeech? = null
+    private var activeSiren: Ringtone? = null
+    private var torchStrobeRunning = false
+    private var mediaPlayer: MediaPlayer? = null
+    private var currentTrackTitle: String = ""
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var frameSink: EventChannel.EventSink? = null
+
+    // مستشعر إنذار الحركة واللمس (Anti-Touch Motion Alarm)
+    private var sensorManager: SensorManager? = null
+    private var motionAlarmArmed = false
+    private var motionAlarmSiren = true
+    private var motionThreshold = 2.6f
+    private var lastMotionAlertMs = 0L
+
+    companion object {
+        @Volatile
+        var eventSink: EventChannel.EventSink? = null
+
+        fun emitNativeEvent(map: Map<String, Any?>) {
+            Handler(Looper.getMainLooper()).post {
+                try { eventSink?.success(map) } catch (_: Exception) {}
+            }
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val ar = tts?.setLanguage(Locale("ar"))
+                if (ar == TextToSpeech.LANG_MISSING_DATA || ar == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    tts?.setLanguage(Locale.US)
+                }
+            }
+        }
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        FullScreenBannerActivity.onAcknowledged = { title ->
+            emitNativeEvent(mapOf("type" to "banner_ack", "title" to title, "ts" to System.currentTimeMillis()))
+        }
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, FRAME_CHANNEL)
             .setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                    frameSink = events
-                    ScreenCaptureService.onLiveFrame = { bytes ->
-                        mainHandler.post { frameSink?.success(bytes) }
-                    }
+                    ScreenCaptureService.frameSink = events
                 }
-
                 override fun onCancel(arguments: Any?) {
-                    ScreenCaptureService.onLiveFrame = null
-                    frameSink = null
+                    ScreenCaptureService.frameSink = null
+                }
+            })
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    eventSink = events
+                }
+                override fun onCancel(arguments: Any?) {
+                    eventSink = null
                 }
             })
 
@@ -65,280 +122,583 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "checkPermissions" -> {
-                        val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            ContextCompat.checkSelfPermission(
-                                this, Manifest.permission.POST_NOTIFICATIONS
-                            ) == PackageManager.PERMISSION_GRANTED
+                        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        val ignoringBattery = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            pm.isIgnoringBatteryOptimizations(packageName)
                         } else true
-                        result.success(
-                            mapOf(
-                                "accessibility" to (ControlAccessibilityService.instance != null),
-                                "screen_capture" to (ScreenCaptureService.instance != null),
-                                "notifications" to notifOk
-                            )
-                        )
+                        val overlayOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            Settings.canDrawOverlays(this)
+                        } else true
+                        val writeSettingsOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            Settings.System.canWrite(this)
+                        } else true
+                        result.success(mapOf(
+                            "accessibility" to (ControlAccessibilityService.instance != null),
+                            "screenCapture" to ScreenCaptureService.isRunning,
+                            "backgroundService" to WaslBackgroundService.isRunning,
+                            "ignoringBattery" to ignoringBattery,
+                            "overlay" to overlayOk,
+                            "writeSettings" to writeSettingsOk,
+                            "motionAlarm" to motionAlarmArmed,
+                            "sdkInt" to Build.VERSION.SDK_INT
+                        ))
                     }
-
                     "openAccessibilitySettings" -> {
-                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        })
                         result.success(true)
                     }
-
+                    "openSystemSettings" -> {
+                        val section = call.argument<String>("section") ?: "accessibility"
+                        openSettingsSection(section)
+                        result.success(true)
+                    }
                     "requestNotificationPermission" -> {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            ActivityCompat.requestPermissions(
-                                this,
-                                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                                REQ_NOTIF_PERM
-                            )
+                            ActivityCompat.requestPermissions(this, arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101)
                         }
                         result.success(true)
                     }
-
-                    "requestScreenCapture" -> {
-                        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                        pendingCaptureResult = result
-                        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_SCREEN_CAPTURE)
+                    "requestIgnoreBatteryOptimizations" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            try {
+                                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                    data = Uri.parse("package:$packageName")
+                                }
+                                startActivity(intent)
+                            } catch (_: Exception) {
+                                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            }
+                        }
+                        result.success(true)
                     }
-
+                    "setPersistentBackground" -> {
+                        val enable = call.argument<Boolean>("enable") ?: true
+                        val svcIntent = Intent(this, WaslBackgroundService::class.java)
+                        if (enable) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svcIntent)
+                            else startService(svcIntent)
+                        } else {
+                            stopService(svcIntent)
+                        }
+                        result.success(true)
+                    }
+                    "requestScreenCapture" -> {
+                        val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+                        pendingProjectionResult = result
+                        startActivityForResult(mgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+                    }
+                    "getDeepDiagnostics" -> result.success(collectDeepDiagnostics())
+                    "getDeviceStatus" -> result.success(collectDeepDiagnostics())
                     "showNotification" -> {
-                        val title = call.argument<String>("title") ?: "رسالة من الكمبيوتر"
+                        val title = call.argument<String>("title") ?: "وصل لينك"
                         val body = call.argument<String>("body") ?: ""
                         val urgent = call.argument<Boolean>("urgent") ?: false
                         showLocalNotification(title, body, urgent)
                         result.success(true)
                     }
-
-                    "playRingAlert" -> {
-                        val duration = (call.argument<Int>("duration") ?: 1800).toLong()
-                        triggerRingAlert(duration)
+                    "showFullScreenBanner" -> {
+                        val title = call.argument<String>("title") ?: "تنبيه من الكمبيوتر"
+                        val body = call.argument<String>("body") ?: ""
+                        val sound = call.argument<Boolean>("sound") ?: true
+                        val intent = Intent(this, FullScreenBannerActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                            putExtra("title", title)
+                            putExtra("body", body)
+                            putExtra("sound", sound)
+                        }
+                        startActivity(intent)
                         result.success(true)
                     }
-
-                    "performGlobalAction" -> {
-                        val action = call.argument<String>("action") ?: "home"
-                        val ok = ControlAccessibilityService.instance?.performActionByName(action) ?: false
-                        result.success(ok)
-                    }
-
-                    "injectTap" -> {
-                        val x = call.argument<Double>("x") ?: 0.5
-                        val y = call.argument<Double>("y") ?: 0.5
-                        val ok = ControlAccessibilityService.instance?.performTap(x, y, 65L) ?: false
-                        result.success(ok)
-                    }
-
-                    "injectLongPress" -> {
-                        val x = call.argument<Double>("x") ?: 0.5
-                        val y = call.argument<Double>("y") ?: 0.5
-                        val ok = ControlAccessibilityService.instance?.performTap(x, y, 600L) ?: false
-                        result.success(ok)
-                    }
-
-                    "injectSwipe" -> {
-                        val x1 = call.argument<Double>("x1") ?: 0.5
-                        val y1 = call.argument<Double>("y1") ?: 0.7
-                        val x2 = call.argument<Double>("x2") ?: 0.5
-                        val y2 = call.argument<Double>("y2") ?: 0.3
-                        val dur = (call.argument<Int>("duration") ?: 240).toLong()
-                        val ok = ControlAccessibilityService.instance?.performSwipe(x1, y1, x2, y2, dur) ?: false
-                        result.success(ok)
-                    }
-
-                    "inputText" -> {
+                    "showFloatingNote" -> {
                         val text = call.argument<String>("text") ?: ""
-                        val ok = ControlAccessibilityService.instance?.inputTextIntoFocusedField(text) ?: false
-                        if (!ok) {
-                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("WaslLink", text))
+                        mainHandler.post {
+                            Toast.makeText(applicationContext, text, Toast.LENGTH_LONG).show()
                         }
-                        result.success(ok)
+                        showLocalNotification("ملاحظة سريعة", text, false)
+                        result.success(true)
                     }
-
-                    "listApps" -> {
-                        val pm = packageManager
-                        val intent = Intent(Intent.ACTION_MAIN, null).apply {
-                            addCategory(Intent.CATEGORY_LAUNCHER)
+                    "triggerFakeCall" -> {
+                        val caller = call.argument<String>("caller") ?: "الكمبيوتر"
+                        val subtitle = call.argument<String>("subtitle") ?: "مكالمة واردة..."
+                        val intent = Intent(this, FakeCallActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                            putExtra("caller", caller)
+                            putExtra("subtitle", subtitle)
                         }
-                        val apps = pm.queryIntentActivities(intent, 0)
-                            .map { ri ->
-                                mapOf(
-                                    "name" to ri.loadLabel(pm).toString(),
-                                    "package" to ri.activityInfo.packageName
-                                )
-                            }
-                            .distinctBy { it["package"] }
-                            .sortedBy { it["name"] }
-                        result.success(apps)
+                        startActivity(intent)
+                        result.success(true)
                     }
-
-                    "launchApp" -> {
-                        val pkg = call.argument<String>("package") ?: ""
-                        val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
-                        if (launchIntent != null) {
-                            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            startActivity(launchIntent)
+                    "speakText" -> {
+                        val text = call.argument<String>("text") ?: ""
+                        val loud = call.argument<Boolean>("loud") ?: false
+                        if (loud) {
+                            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                            am.setStreamVolume(AudioManager.STREAM_MUSIC, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC), 0)
+                        }
+                        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "wasl_${System.currentTimeMillis()}")
+                        result.success(true)
+                    }
+                    "setSystemAlarm" -> {
+                        val hour = call.argument<Int>("hour") ?: 7
+                        val minute = call.argument<Int>("minute") ?: 0
+                        val label = call.argument<String>("label") ?: "منبه وصل لينك"
+                        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                            putExtra(AlarmClock.EXTRA_HOUR, hour)
+                            putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                            putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        try {
+                            startActivity(intent)
                             result.success(true)
-                        } else {
+                        } catch (_: Exception) {
                             result.success(false)
                         }
                     }
-
-                    "adjustVolume" -> {
-                        val dir = call.argument<String>("direction") ?: "up"
-                        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                        when (dir) {
-                            "up" -> audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
-                            "down" -> audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
-                            "mute" -> audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
-                        }
+                    "setStreamConfig" -> {
+                        val fps = call.argument<Int>("fps") ?: 5
+                        val quality = call.argument<Int>("quality") ?: 48
+                        val maxWidth = call.argument<Int>("maxWidth") ?: 540
+                        ScreenCaptureService.instance?.updateConfig(fps, quality, maxWidth)
                         result.success(true)
                     }
-
+                    "captureSingleFrame" -> {
+                        val silent = call.argument<Boolean>("silent") ?: true
+                        val bytes = ScreenCaptureService.instance?.captureSingleFrame()
+                        if (bytes != null) {
+                            result.success(bytes)
+                        } else if (silent && ControlAccessibilityService.instance != null) {
+                            ControlAccessibilityService.instance?.takeSilentScreenshot { b ->
+                                mainHandler.post { result.success(b) }
+                            }
+                        } else {
+                            result.success(null)
+                        }
+                    }
+                    "startLiveStream" -> {
+                        val fps = call.argument<Int>("fps") ?: 5
+                        val quality = call.argument<Int>("quality") ?: 48
+                        val maxWidth = call.argument<Int>("maxWidth") ?: 540
+                        ScreenCaptureService.instance?.startStream(fps, quality, maxWidth)
+                        result.success(ScreenCaptureService.isRunning)
+                    }
+                    "stopLiveStream" -> {
+                        ScreenCaptureService.instance?.stopStream()
+                        result.success(true)
+                    }
+                    "performTap" -> {
+                        val x = (call.argument<Number>("x") ?: 0.5).toFloat()
+                        val y = (call.argument<Number>("y") ?: 0.5).toFloat()
+                        result.success(ControlAccessibilityService.instance?.tapNormalized(x, y, 55L) ?: false)
+                    }
+                    "performLongPress" -> {
+                        val x = (call.argument<Number>("x") ?: 0.5).toFloat()
+                        val y = (call.argument<Number>("y") ?: 0.5).toFloat()
+                        result.success(ControlAccessibilityService.instance?.tapNormalized(x, y, 650L) ?: false)
+                    }
+                    "performSwipe" -> {
+                        val x1 = (call.argument<Number>("x1") ?: 0.5).toFloat()
+                        val y1 = (call.argument<Number>("y1") ?: 0.5).toFloat()
+                        val x2 = (call.argument<Number>("x2") ?: 0.5).toFloat()
+                        val y2 = (call.argument<Number>("y2") ?: 0.2).toFloat()
+                        val dur = (call.argument<Number>("durationMs") ?: 260).toLong()
+                        result.success(ControlAccessibilityService.instance?.swipeNormalized(x1, y1, x2, y2, dur) ?: false)
+                    }
+                    "performSmoothPath" -> {
+                        val rawPts = call.argument<List<Map<String, Any>>>("points") ?: emptyList()
+                        val dur = (call.argument<Number>("durationMs") ?: 220).toLong()
+                        val pts = rawPts.mapNotNull { m ->
+                            val x = (m["x"] as? Number)?.toFloat()
+                            val y = (m["y"] as? Number)?.toFloat()
+                            if (x != null && y != null) Pair(x, y) else null
+                        }
+                        result.success(ControlAccessibilityService.instance?.performSmoothPath(pts, dur) ?: false)
+                    }
+                    "wakeScreenOnly" -> {
+                        val swipeUp = call.argument<Boolean>("swipeUp") ?: false
+                        val svc = ControlAccessibilityService.instance
+                        if (svc != null) {
+                            svc.wakeScreen()
+                            if (swipeUp) {
+                                mainHandler.postDelayed({ svc.swipeNormalized(0.5f, 0.84f, 0.5f, 0.24f, 320L) }, 380L)
+                            }
+                            result.success(true)
+                        } else {
+                            wakeScreenFallback()
+                            result.success(true)
+                        }
+                    }
+                    "unlockPhoneWithPin" -> {
+                        val pin = call.argument<String>("pin") ?: ""
+                        val launchPkg = call.argument<String>("launchPkg")
+                        val svc = ControlAccessibilityService.instance
+                        if (svc == null) {
+                            result.success(false)
+                        } else {
+                            svc.wakeAndUnlockWithPin(pin) { ok ->
+                                if (ok && !launchPkg.isNullOrBlank()) {
+                                    mainHandler.postDelayed({ launchPackage(launchPkg) }, 650L)
+                                }
+                                mainHandler.post { result.success(ok) }
+                            }
+                        }
+                    }
+                    "unlockPhoneWithPattern" -> {
+                        val raw = call.argument<List<Number>>("pattern") ?: emptyList()
+                        val nodes = raw.map { it.toInt() }
+                        val launchPkg = call.argument<String>("launchPkg")
+                        val svc = ControlAccessibilityService.instance
+                        if (svc == null) {
+                            result.success(false)
+                        } else {
+                            svc.wakeAndUnlockWithPattern(nodes) { ok ->
+                                if (ok && !launchPkg.isNullOrBlank()) {
+                                    mainHandler.postDelayed({ launchPackage(launchPkg) }, 650L)
+                                }
+                                mainHandler.post { result.success(ok) }
+                            }
+                        }
+                    }
+                    "setMotionAlarm" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        val siren = call.argument<Boolean>("siren") ?: true
+                        val threshold = (call.argument<Number>("sensitivity") ?: 2.6).toFloat()
+                        toggleMotionAlarm(enabled, siren, threshold)
+                        result.success(motionAlarmArmed)
+                    }
+                    "setScreenBrightness" -> {
+                        val percent = (call.argument<Int>("percent") ?: 50).coerceIn(5, 100)
+                        val ok = applyScreenBrightness(percent)
+                        result.success(ok)
+                    }
+                    "performGlobalAction" -> {
+                        val act = call.argument<String>("action") ?: ""
+                        val code = when (act) {
+                            "home" -> AccessibilityService.GLOBAL_ACTION_HOME
+                            "back" -> AccessibilityService.GLOBAL_ACTION_BACK
+                            "recents" -> AccessibilityService.GLOBAL_ACTION_RECENTS
+                            "notifications" -> AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
+                            "quick_settings" -> AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS
+                            "lock_screen" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN else -1
+                            "split_screen" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN else -1
+                            "power_dialog" -> AccessibilityService.GLOBAL_ACTION_POWER_DIALOG
+                            else -> -1
+                        }
+                        result.success(if (code != -1) (ControlAccessibilityService.instance?.performGlobal(code) ?: false) else false)
+                    }
+                    "inputText" -> {
+                        val text = call.argument<String>("text") ?: ""
+                        result.success(ControlAccessibilityService.instance?.inputText(text) ?: false)
+                    }
+                    "setClipboard" -> {
+                        val text = call.argument<String>("text") ?: ""
+                        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cb.setPrimaryClip(ClipData.newPlainText("WaslLink", text))
+                        result.success(true)
+                    }
+                    "getClipboard" -> {
+                        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val txt = cb.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+                        result.success(txt)
+                    }
+                    "setVolumeChannel" -> {
+                        val ch = call.argument<String>("channel") ?: "music"
+                        val percent = (call.argument<Int>("percent") ?: 50).coerceIn(0, 100)
+                        val stream = when (ch) {
+                            "ring" -> AudioManager.STREAM_RING
+                            "alarm" -> AudioManager.STREAM_ALARM
+                            else -> AudioManager.STREAM_MUSIC
+                        }
+                        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        val max = am.getStreamMaxVolume(stream)
+                        am.setStreamVolume(stream, (max * percent) / 100, 0)
+                        result.success(true)
+                    }
                     "setRingerMode" -> {
                         val mode = call.argument<String>("mode") ?: "normal"
-                        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
                         try {
-                            audio.ringerMode = when (mode) {
+                            am.ringerMode = when (mode) {
                                 "vibrate" -> AudioManager.RINGER_MODE_VIBRATE
                                 "silent" -> AudioManager.RINGER_MODE_SILENT
                                 else -> AudioManager.RINGER_MODE_NORMAL
                             }
                             result.success(true)
-                        } catch (_: SecurityException) {
-                            result.success(false)
-                        }
-                    }
-
-                    "toggleTorch" -> {
-                        val enable = call.argument<Boolean>("enable") ?: false
-                        try {
-                            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                            val camId = cm.cameraIdList.firstOrNull()
-                            if (camId != null) {
-                                cm.setTorchMode(camId, enable)
-                                result.success(true)
-                            } else result.success(false)
                         } catch (_: Exception) {
                             result.success(false)
                         }
                     }
-
-                    "copyToClipboard" -> {
-                        val text = call.argument<String>("text") ?: ""
-                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("WaslLink", text))
+                    "vibratePattern" -> {
+                        val pattern = call.argument<String>("pattern") ?: "gentle"
+                        triggerVibration(pattern)
                         result.success(true)
                     }
-
+                    "setKeepScreenAwake" -> {
+                        val enable = call.argument<Boolean>("enable") ?: false
+                        mainHandler.post {
+                            if (enable) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                        result.success(true)
+                    }
+                    "setLockGuard" -> {
+                        ControlAccessibilityService.lockGuardEnabled = call.argument<Boolean>("enable") ?: false
+                        result.success(true)
+                    }
+                    "setFocusGuard" -> {
+                        val pkg = call.argument<String>("package")
+                        ControlAccessibilityService.focusGuardTarget = if (pkg.isNullOrBlank()) null else pkg
+                        result.success(true)
+                    }
+                    "toggleTorch" -> {
+                        val on = call.argument<Boolean>("on") ?: false
+                        torchStrobeRunning = false
+                        setTorch(on)
+                        result.success(true)
+                    }
+                    "triggerTorchStrobe" -> {
+                        val cycles = (call.argument<Int>("cycles") ?: 6).coerceIn(1, 20)
+                        startTorchStrobe(cycles)
+                        result.success(true)
+                    }
+                    "triggerSiren" -> {
+                        val play = call.argument<Boolean>("play") ?: true
+                        toggleSiren(play)
+                        result.success(true)
+                    }
+                    "mediaKey" -> {
+                        val key = call.argument<String>("key") ?: "play_pause"
+                        sendMediaKey(key)
+                        result.success(true)
+                    }
+                    "listInstalledApps" -> result.success(listLaunchableApps())
+                    "launchApp" -> {
+                        val pkg = call.argument<String>("package") ?: ""
+                        result.success(launchPackage(pkg))
+                    }
+                    "openUrl" -> {
+                        val url = call.argument<String>("url") ?: ""
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+                            result.success(true)
+                        } catch (_: Exception) { result.success(false) }
+                    }
+                    "listAudioTracks" -> result.success(listLocalAudioTracks())
+                    "playLocalTrack" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        val title = call.argument<String>("title") ?: ""
+                        result.success(playAudioFile(path, title))
+                    }
+                    "pauseLocalTrack" -> {
+                        try {
+                            if (mediaPlayer?.isPlaying == true) mediaPlayer?.pause() else mediaPlayer?.start()
+                            result.success(true)
+                        } catch (_: Exception) { result.success(false) }
+                    }
+                    "stopLocalTrack" -> {
+                        try {
+                            mediaPlayer?.stop(); mediaPlayer?.release(); mediaPlayer = null; currentTrackTitle = ""
+                            result.success(true)
+                        } catch (_: Exception) { result.success(false) }
+                    }
+                    "listPhoneFiles" -> {
+                        val category = call.argument<String>("category") ?: "all"
+                        result.success(listCategorizedFiles(category))
+                    }
+                    "readFileBase64" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        try {
+                            val f = File(path).canonicalFile
+                            val allowedRoots = listOf(
+                                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+                                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
+                            ).mapNotNull { try { it?.canonicalPath } catch (_: Exception) { null } }
+                            val inAllowed = allowedRoots.any { root -> f.path.startsWith(root) }
+                            if (inAllowed && f.isFile && f.exists() && f.length() <= 15 * 1024 * 1024) {
+                                result.success(Base64.encodeToString(f.readBytes(), Base64.NO_WRAP))
+                            } else result.success(null)
+                        } catch (_: Exception) { result.success(null) }
+                    }
                     "saveReceivedFile" -> {
                         val name = call.argument<String>("name") ?: "file.bin"
-                        val bytes = call.argument<ByteArray>("bytes")
-                        if (bytes != null) {
-                            val savedPath = saveFileLocally(name, bytes)
-                            result.success(savedPath)
-                        } else {
-                            result.success(null)
-                        }
+                        val b64 = call.argument<String>("b64") ?: ""
+                        result.success(saveIncomingFile(name, b64))
                     }
-
-                    "getDeviceStatus" -> {
-                        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-                        val bat = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-                        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-                        val dm = DisplayMetrics()
-                        @Suppress("DEPRECATION")
-                        wm.defaultDisplay.getRealMetrics(dm)
-                        result.success(
-                            mapOf(
-                                "battery" to bat,
-                                "screen_w" to dm.widthPixels,
-                                "screen_h" to dm.heightPixels,
-                                "active_app" to ControlAccessibilityService.currentPackageName,
-                                "accessibility" to (ControlAccessibilityService.instance != null),
-                                "screen_capture" to (ScreenCaptureService.instance != null)
-                            )
-                        )
-                    }
-
-                    "takeSilentScreenshot" -> {
-                        val quality = call.argument<Int>("quality") ?: 55
-                        val bytes = ScreenCaptureService.instance?.captureSingleFrame(quality, allowCache = true)
-                        result.success(bytes)
-                    }
-
-                    "startLiveStream" -> {
-                        val fps = call.argument<Int>("fps") ?: 6
-                        val quality = call.argument<Int>("quality") ?: 45
-                        val svc = ScreenCaptureService.instance
-                        if (svc != null) {
-                            svc.startStreaming(fps, quality)
-                            result.success(true)
-                        } else {
-                            result.success(false)
-                        }
-                    }
-
-                    "stopLiveStream" -> {
-                        ScreenCaptureService.instance?.stopStreaming()
-                        result.success(true)
-                    }
-
                     else -> result.notImplemented()
                 }
             }
     }
 
-    private fun triggerRingAlert(durationMs: Long) {
+    private fun openSettingsSection(section: String) {
         try {
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            val ringtone = RingtoneManager.getRingtone(applicationContext, uri)
-            ringtone?.play()
-            mainHandler.postDelayed({ ringtone?.stop() }, durationMs.coerceIn(500L, 5000L))
-        } catch (_: Exception) {}
-
-        try {
-            @Suppress("DEPRECATION")
-            val vib = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vib.vibrate(VibrationEffect.createOneShot(600, VibrationEffect.DEFAULT_AMPLITUDE))
-            } else {
-                @Suppress("DEPRECATION")
-                vib.vibrate(600)
+            val intent = when (section) {
+                "overlay" -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                "write_settings" -> Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName"))
+                "battery" -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                "miui_autostart" -> Intent().apply {
+                    component = ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
+                }
+                else -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
             }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            } catch (_: Exception) {}
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wakeScreenFallback() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wl = pm.newWakeLock(
+                PowerManager.FULL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
+                "WaslLink::FallbackWake"
+            )
+            wl.acquire(4000L)
         } catch (_: Exception) {}
     }
 
-    private fun saveFileLocally(name: String, bytes: ByteArray): String? {
-        return try {
-            val safeName = name.replace(Regex("[^a-zA-Z0-9._\\-\\u0600-\\u06FF]"), "_")
-            val baseDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
-            val folder = File(baseDir, "WaslLink")
-            if (!folder.exists()) folder.mkdirs()
-            val outFile = File(folder, safeName)
-            outFile.writeBytes(bytes)
-            outFile.absolutePath
-        } catch (_: Exception) {
-            null
+    private fun toggleMotionAlarm(enable: Boolean, siren: Boolean, threshold: Float) {
+        motionAlarmArmed = enable
+        motionAlarmSiren = siren
+        motionThreshold = threshold.coerceIn(1.2f, 8.0f)
+        val sm = sensorManager ?: return
+        val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+        sm.unregisterListener(this)
+        if (enable) {
+            sm.registerListener(this, accel, SensorManager.SENSOR_DELAY_NORMAL)
         }
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        if (!motionAlarmArmed || event?.sensor?.type != Sensor.TYPE_ACCELEROMETER) return
+        val x = event.values[0]
+        val y = event.values[1]
+        val z = event.values[2]
+        val accel = sqrt((x * x + y * y + z * z).toDouble()).toFloat()
+        val delta = kotlin.math.abs(accel - SensorManager.GRAVITY_EARTH)
+        val now = System.currentTimeMillis()
+        if (delta > motionThreshold && now - lastMotionAlertMs > 3500L) {
+            lastMotionAlertMs = now
+            emitNativeEvent(mapOf(
+                "type" to "motion_alert",
+                "delta" to delta.toDouble(),
+                "ts" to now
+            ))
+            if (motionAlarmSiren) {
+                triggerVibration("sos")
+                toggleSiren(true)
+                mainHandler.postDelayed({ toggleSiren(false) }, 3500L)
+            }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private fun applyScreenBrightness(percent: Int): Boolean {
+        val value = (percent * 255) / 100
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Settings.System.canWrite(this)) {
+                Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+                Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, value)
+                true
+            } else {
+                mainHandler.post {
+                    val lp = window.attributes
+                    lp.screenBrightness = percent / 100f
+                    window.attributes = lp
+                }
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun collectDeepDiagnostics(): Map<String, Any> {
+        val ifilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        val bStatus = registerReceiver(null, ifilter)
+        val level = bStatus?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = bStatus?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val batteryPct = if (level >= 0) (level * 100) / scale else 0
+        val status = bStatus?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        val tempTenths = bStatus?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+        val tempC = tempTenths / 10.0
+
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(mi)
+        val totalRamMb = (mi.totalMem / (1024 * 1024)).toInt()
+        val availRamMb = (mi.availMem / (1024 * 1024)).toInt()
+        val usedRamMb = (totalRamMb - availRamMb).coerceAtLeast(0)
+
+        val stat = StatFs(Environment.getDataDirectory().path)
+        val totalGb = (stat.totalBytes / (1024.0 * 1024.0 * 1024.0))
+        val freeGb = (stat.availableBytes / (1024.0 * 1024.0 * 1024.0))
+
+        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        fun pct(stream: Int): Int {
+            val max = audio.getStreamMaxVolume(stream).coerceAtLeast(1)
+            return (audio.getStreamVolume(stream) * 100) / max
+        }
+        val ringerMode = when (audio.ringerMode) {
+            AudioManager.RINGER_MODE_SILENT -> "silent"
+            AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+            else -> "normal"
+        }
+
+        val wifiMgr = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val rssi = try { wifiMgr.connectionInfo?.rssi ?: -100 } catch (_: Exception) { -100 }
+        val wifiPct = WifiManager.calculateSignalLevel(rssi, 100)
+
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val screenOn = pm.isInteractive
+        val uptimeMin = (SystemClock.elapsedRealtime() / 60000L).toInt()
+
+        return mapOf(
+            "model" to "${Build.MANUFACTURER} ${Build.MODEL}",
+            "android" to "Android ${Build.VERSION.RELEASE}",
+            "battery" to batteryPct,
+            "charging" to isCharging,
+            "tempC" to tempC,
+            "ramUsedMb" to usedRamMb,
+            "ramTotalMb" to totalRamMb,
+            "storageFreeGb" to String.format(Locale.US, "%.1f", freeGb),
+            "storageTotalGb" to String.format(Locale.US, "%.1f", totalGb),
+            "wifiPct" to wifiPct,
+            "volMusic" to pct(AudioManager.STREAM_MUSIC),
+            "volRing" to pct(AudioManager.STREAM_RING),
+            "volAlarm" to pct(AudioManager.STREAM_ALARM),
+            "ringerMode" to ringerMode,
+            "screenOn" to screenOn,
+            "uptimeMin" to uptimeMin,
+            "motionAlarm" to motionAlarmArmed,
+            "activeApp" to ControlAccessibilityService.currentPackage,
+            "nowPlaying" to currentTrackTitle
+        )
     }
 
     private fun showLocalNotification(title: String, body: String, urgent: Boolean) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channelId = if (urgent) "wasllink_urgent_v2" else "wasllink_normal_v2"
+        val chId = if (urgent) "wasl_urgent_v5" else "wasl_info_v5"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                channelId,
-                if (urgent) "تنبيهات عاجلة من الكمبيوتر" else "رسائل من الكمبيوتر",
-                if (urgent) NotificationManager.IMPORTANCE_HIGH else NotificationManager.IMPORTANCE_DEFAULT
-            ).apply {
-                enableVibration(urgent)
-            }
+            val ch = NotificationChannel(chId, if (urgent) "تنبيهات عاجلة" else "إشعارات وصل لينك",
+                if (urgent) NotificationManager.IMPORTANCE_HIGH else NotificationManager.IMPORTANCE_DEFAULT)
             nm.createNotificationChannel(ch)
         }
-
-        val notif = NotificationCompat.Builder(this, channelId)
+        val n = NotificationCompat.Builder(this, chId)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(title)
             .setContentText(body)
@@ -346,29 +706,203 @@ class MainActivity : FlutterActivity() {
             .setPriority(if (urgent) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .build()
-
-        nm.notify((System.currentTimeMillis() % 10000).toInt(), notif)
+        nm.notify((System.currentTimeMillis() % 99999).toInt(), n)
     }
 
-    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
+    private fun triggerVibration(pattern: String) {
+        val vib = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        val timings = when (pattern) {
+            "triple" -> longArrayOf(0, 120, 90, 120, 90, 180)
+            "sos" -> longArrayOf(0, 120, 80, 120, 80, 120, 200, 350, 100, 350, 100, 350)
+            "heartbeat" -> longArrayOf(0, 80, 80, 160, 420, 80, 80, 160)
+            else -> longArrayOf(0, 180)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            vib.vibrate(VibrationEffect.createWaveform(timings, -1))
+        } else {
+            vib.vibrate(timings, -1)
+        }
+    }
+
+    private fun setTorch(on: Boolean) {
+        try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val id = cm.cameraIdList.firstOrNull() ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) cm.setTorchMode(id, on)
+        } catch (_: Exception) {}
+    }
+
+    private fun startTorchStrobe(cycles: Int) {
+        torchStrobeRunning = true
+        Thread {
+            for (i in 0 until cycles) {
+                if (!torchStrobeRunning) break
+                setTorch(true); Thread.sleep(160)
+                setTorch(false); Thread.sleep(160)
+            }
+            setTorch(false)
+            torchStrobeRunning = false
+        }.start()
+    }
+
+    private fun toggleSiren(play: Boolean) {
+        try {
+            activeSiren?.stop()
+            activeSiren = null
+            if (play) {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0)
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                val rt = RingtoneManager.getRingtone(applicationContext, uri)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    rt.audioAttributes = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                }
+                rt.play()
+                activeSiren = rt
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun sendMediaKey(key: String) {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val code = when (key) {
+            "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "prev" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        }
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+    }
+
+    private fun listLaunchableApps(): List<Map<String, String>> {
+        val pm = packageManager
+        val intent = Intent(Intent.ACTION_MAIN, null).apply { addCategory(Intent.CATEGORY_LAUNCHER) }
+        val apps = pm.queryIntentActivities(intent, 0)
+        return apps.mapNotNull { ri ->
+            val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+            val name = ri.loadLabel(pm)?.toString() ?: pkg
+            mapOf("name" to name, "package" to pkg)
+        }.sortedBy { it["name"] }.take(80)
+    }
+
+    private fun launchPackage(pkg: String): Boolean {
+        return try {
+            val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return false
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            true
+        } catch (_: Exception) { false }
+    }
+
+    private fun listLocalAudioTracks(): List<Map<String, Any>> {
+        val out = mutableListOf<Map<String, Any>>()
+        try {
+            val proj = arrayOf(MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST, MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.DURATION)
+            contentResolver.query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, proj, "${MediaStore.Audio.Media.IS_MUSIC}!=0", null, "${MediaStore.Audio.Media.DATE_ADDED} DESC")?.use { c ->
+                while (c.moveToNext() && out.size < 60) {
+                    val path = c.getString(2) ?: continue
+                    out.add(mapOf(
+                        "title" to (c.getString(0) ?: File(path).name),
+                        "artist" to (c.getString(1) ?: "غير معروف"),
+                        "path" to path,
+                        "duration" to c.getLong(3)
+                    ))
+                }
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
+    private fun playAudioFile(path: String, title: String): Boolean {
+        return try {
+            mediaPlayer?.stop(); mediaPlayer?.release()
+            mediaPlayer = MediaPlayer().apply {
+                setDataSource(path)
+                prepare()
+                start()
+            }
+            currentTrackTitle = title.ifEmpty { File(path).name }
+            true
+        } catch (_: Exception) { false }
+    }
+
+    private fun listCategorizedFiles(category: String): List<Map<String, Any>> {
+        val dirs = listOf(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        )
+        val imgExt = setOf("jpg", "jpeg", "png", "webp", "gif")
+        val audExt = setOf("mp3", "wav", "m4a", "ogg", "flac")
+        val docExt = setOf("pdf", "txt", "doc", "docx", "zip", "apk", "xlsx")
+        val list = mutableListOf<Map<String, Any>>()
+        for (d in dirs) {
+            if (d == null || !d.exists()) continue
+            d.listFiles()?.sortedByDescending { it.lastModified() }?.take(35)?.forEach { f ->
+                if (f.isFile) {
+                    val ext = f.extension.lowercase(Locale.US)
+                    val cat = when {
+                        imgExt.contains(ext) -> "images"
+                        audExt.contains(ext) -> "audio"
+                        docExt.contains(ext) -> "docs"
+                        else -> "other"
+                    }
+                    if (category == "all" || category == cat) {
+                        list.add(mapOf(
+                            "name" to f.name,
+                            "path" to f.absolutePath,
+                            "size" to f.length(),
+                            "category" to cat
+                        ))
+                    }
+                }
+            }
+        }
+        return list.take(80)
+    }
+
+    private fun saveIncomingFile(name: String, b64: String): String? {
+        return try {
+            val baseName = File(name).name.replace(Regex("[<>:\"/\\\\|?*]"), "_").replace("..", "_")
+            val safe = if (baseName.isBlank()) "received_file.bin" else baseName
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "WaslLink").canonicalFile
+            if (!dir.exists()) dir.mkdirs()
+            val out = File(dir, safe).canonicalFile
+            if (!out.path.startsWith(dir.path)) return null
+            out.writeBytes(Base64.decode(b64, Base64.DEFAULT))
+            out.absolutePath
+        } catch (_: Exception) { null }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_SCREEN_CAPTURE) {
+        if (requestCode == REQ_MEDIA_PROJECTION) {
             if (resultCode == Activity.RESULT_OK && data != null) {
-                val svcIntent = Intent(this, ScreenCaptureService::class.java).apply {
-                    putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
-                    putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
+                val svc = Intent(this, ScreenCaptureService::class.java).apply {
+                    putExtra("resultCode", resultCode)
+                    putExtra("data", data)
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(svcIntent)
-                } else {
-                    startService(svcIntent)
-                }
-                pendingCaptureResult?.success(true)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svc)
+                else startService(svc)
+                pendingProjectionResult?.success(true)
             } else {
-                pendingCaptureResult?.success(false)
+                pendingProjectionResult?.success(false)
             }
-            pendingCaptureResult = null
+            pendingProjectionResult = null
         }
+    }
+
+    override fun onDestroy() {
+        sensorManager?.unregisterListener(this)
+        tts?.shutdown()
+        mediaPlayer?.release()
+        activeSiren?.stop()
+        super.onDestroy()
     }
 }

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">وصل لينك برو</string>
-    <string name="accessibility_service_description">يسمح لبرنامج وصل لينك برو على الكمبيوتر بالتحكم العميق بالهاتف عبر الشبكة المحلية (اللمس، السحب، الكتابة، التنقل، والقفل).</string>
+    <string name="app_name">وصل لينك</string>
+    <string name="accessibility_service_description">يسمح لبرنامج وصل لينك (WaslLink Infinity) بالتحكم السلس بالهاتف وفتح شاشة القفل بالرمز وإرسال اللمسات والتنقل عبر شبكتك المحلية فقط بدون إنترنت.</string>
 </resources>

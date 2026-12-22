@@ -1,17 +1,20 @@
 @echo off
 chcp 65001 >nul
 echo ===================================================
-echo   بناء برنامج وصل لينك برو v2.0 لويندوز (.exe)
+echo   بناء وصل لينك إنفينيتي (WaslLink Infinity v5.0) - Windows
 echo ===================================================
-if not exist "windows" (
-    echo [1/3] تجهيز ملفات منصة ويندوز الأصلية...
-    call flutter create --platforms=windows .
+cd /d "%~dp0\.."
+if not exist "windows\CMakeLists.txt" (
+    echo [1/4] تهيئة ملفات منصة Windows...
+    flutter create --platforms=windows .
 )
-echo [2/3] جلب الحزم الخفيفة...
-call flutter pub get
-echo [3/3] بناء النسخة النهائية الخفيفة (Release)...
-call flutter build windows --release
+echo [2/4] تثبيت الأيقونة الرسمية للبرنامج...
+copy /Y "windows\runner\resources\app_icon.ico" "windows\runner\resources\app_icon.ico" >nul 2>&1
+echo [3/4] جلب الحزم...
+flutter pub get
+echo [4/4] بناء النسخة النهائية الخفيفة (Release EXE)...
+flutter build windows --release
 echo.
-echo تم البناء بنجاح! ستجد البرنامج الجاهز في:
+echo تم البناء بنجاح! ستجد البرنامج داخل:
 echo build\windows\x64\runner\Release\wasllink.exe
 pause

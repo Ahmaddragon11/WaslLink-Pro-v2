@@ -1,23 +1,26 @@
-#!/bin/bash
-# سكربت بناء تطبيق الأندرويد (.apk) على Google Colab بدون ضغط على الكمبيوتر
+#!/usr/bin/env bash
 set -e
+echo "===================================================="
+echo "  بناء وصل لينك إنفينيتي (WaslLink Infinity v5.0) - Android APK"
+echo "===================================================="
+cd "$(dirname "$0")/.."
 
-echo "=== 1. تثبيت Flutter SDK السريع ==="
-if [ ! -d "$HOME/flutter" ]; then
-  git clone https://github.com/flutter/flutter.git -b stable --depth 1 "$HOME/flutter"
+if [ ! -f "android/build.gradle" ] && [ ! -f "android/build.gradle.kts" ]; then
+  echo "[1/5] تهيئة هيكل أندرويد..."
+  flutter create --platforms=android --org com.ahmaddragon --project-name wasllink .
 fi
-export PATH="$HOME/flutter/bin:$PATH"
 
-echo "=== 2. تجهيز مشروع الأندرويد مع الحفاظ على ملفات Kotlin والـ Manifest ==="
-mkdir -p /tmp/wasllink_v2_backup
-cp -r android/app/src/main/* /tmp/wasllink_v2_backup/
-flutter create --platforms=android --org com.ahmaddragon .
-rm -f android/app/src/main/java/com/ahmaddragon/wasllink/MainActivity.java
-cp -rf /tmp/wasllink_v2_backup/* android/app/src/main/
+echo "[2/5] إزالة أي MainActivity.java افتراضي لتفادي التعارض مع Kotlin..."
+find android/app/src/main/java -name "MainActivity.java" -delete 2>/dev/null || true
 
-echo "=== 3. بناء ملف APK الخفيف (مناسب لـ Redmi 9AT وجميع الهواتف) ==="
+echo "[3/5] التأكد من صلاحيات الأيقونات والموارد..."
+ls -la assets/app_icon.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+
+echo "[4/5] جلب الحزم..."
 flutter pub get
-flutter build apk --release --split-per-abi
 
-echo "=== تم البناء بنجاح! ==="
+echo "[5/5] بناء تطبيق الأندرويد (Release APK)..."
+flutter build apk --release --split-per-abi
+echo ""
+echo "تم البناء بنجاح! ستجد ملفات APK هنا:"
 ls -lh build/app/outputs/flutter-apk/*.apk
