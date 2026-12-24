@@ -12,3 +12,18 @@ When a ZIP is pushed to `main`, GitHub Actions will:
 
 The ZIP may contain a top-level project folder (for example,
 `WaslLink_Pro_v2/`) or project files directly.
+
+To delete obsolete files or directories, place `update_manifest.json` in the
+archive root with this format:
+
+```json
+{
+  "delete": [
+    "lib/old_feature.dart",
+    "assets/unused"
+  ]
+}
+```
+
+Protected GitHub, generated build, dependency cache, and existing update
+directories are never copied by the automation.

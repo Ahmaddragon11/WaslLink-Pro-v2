@@ -17,6 +17,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: zip-update-release
+  cancel-in-progress: false
+
 env:
   FLUTTER_CHANNEL: stable
 
@@ -24,6 +28,7 @@ jobs:
   prepare-update:
     name: Apply uploaded ZIP
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
       commit_sha: ${{ steps.commit.outputs.commit_sha }}
       release_tag: ${{ steps.tag.outputs.release_tag }}
@@ -57,12 +62,30 @@ jobs:
             exit 1
           fi
 
+          UPDATES_ROOT="$(cd updates && pwd -P)"
+          ZIP_REAL="$(realpath "$ZIP")"
+          if [[ "$ZIP_REAL" != "$UPDATES_ROOT"/* ]]; then
+            echo "::error::ZIP must be inside the updates directory"
+            exit 1
+          fi
+
           echo "zip_path=$ZIP" >> "$GITHUB_OUTPUT"
 
       - name: Apply ZIP update
         env:
           UPDATE_ZIP: ${{ steps.find.outputs.zip_path }}
         run: python3 scripts/apply_zip_update.py "$GITHUB_WORKSPACE" "$UPDATE_ZIP"
+
+      - name: Preflight updated Flutter project
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f pubspec.yaml
+          test -d lib
+          grep -Eq '^name:[[:space:]]+[[:alnum:]_-]+[[:space:]]*$' pubspec.yaml
+          grep -Eq '^flutter:' pubspec.yaml
+          git diff --check
+          echo "Project structure preflight passed"
 
       - name: Commit and push applied update
         id: commit
@@ -96,9 +119,24 @@ jobs:
           fi
           echo "release_tag=v${VERSION}-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
+      - name: Package source update for release
+        env:
+          UPDATE_ZIP: ${{ steps.find.outputs.zip_path }}
+        run: |
+          mkdir -p release-update
+          cp "$UPDATE_ZIP" "release-update/Source-Update-${{ steps.tag.outputs.release_tag }}.zip"
+
+      - name: Upload source update
+        uses: actions/upload-artifact@v4
+        with:
+          name: Source-Update
+          path: release-update/*.zip
+          if-no-files-found: error
+
   analyze:
     name: Analyze Dart project
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: prepare-update
     steps:
       - name: Checkout applied update
@@ -112,8 +150,11 @@ jobs:
           channel: ${{ env.FLUTTER_CHANNEL }}
           cache: true
 
-      - name: Install dependencies
-        run: flutter pub get
+      - name: Restore dependencies
+        run: |
+          flutter pub get
+          flutter clean
+          flutter pub get
 
       - name: Analyze
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
@@ -121,6 +162,7 @@ jobs:
   build-android:
     name: Build Android APKs
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     needs: [prepare-update, analyze]
     steps:
       - name: Checkout applied update
@@ -138,16 +180,24 @@ jobs:
       - name: Build Android release APKs
         run: flutter build apk --release --split-per-abi
 
+      - name: Generate Android checksums
+        run: |
+          cd build/app/outputs/flutter-apk
+          sha256sum *.apk > SHA256SUMS.txt
+
       - name: Upload Android APKs
         uses: actions/upload-artifact@v4
         with:
           name: WaslLink-Pro-v2-Android
-          path: build/app/outputs/flutter-apk/*.apk
+          path: |
+            build/app/outputs/flutter-apk/*.apk
+            build/app/outputs/flutter-apk/SHA256SUMS.txt
           if-no-files-found: error
 
   build-windows:
     name: Build Windows portable package
     runs-on: windows-latest
+    timeout-minutes: 60
     needs: [prepare-update, analyze]
     steps:
       - name: Checkout applied update
@@ -177,11 +227,20 @@ jobs:
             -DestinationPath "WaslLink-Pro-v2-Windows.zip" `
             -CompressionLevel Optimal
 
+      - name: Generate Windows checksum
+        shell: pwsh
+        run: |
+          $hash = Get-FileHash -Algorithm SHA256 WaslLink-Pro-v2-Windows.zip
+          "$($hash.Hash)  WaslLink-Pro-v2-Windows.zip" |
+            Set-Content -Encoding ascii WaslLink-Pro-v2-Windows.sha256
+
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
           name: WaslLink-Pro-v2-Windows
-          path: WaslLink-Pro-v2-Windows.zip
+          path: |
+            WaslLink-Pro-v2-Windows.zip
+            WaslLink-Pro-v2-Windows.sha256
           if-no-files-found: error
 
   release:
@@ -200,6 +259,18 @@ jobs:
         with:
           name: WaslLink-Pro-v2-Windows
           path: release-assets
+
+      - name: Download source update
+        uses: actions/download-artifact@v4
+        with:
+          name: Source-Update
+          path: release-assets
+
+      - name: Verify release assets
+        run: |
+          set -euo pipefail
+          test "$(find release-assets -type f | wc -l)" -ge 3
+          find release-assets -type f -print
 
       - name: Create release
         uses: softprops/action-gh-release@v2

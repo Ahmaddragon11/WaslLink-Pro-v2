@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import os
+import json
 import shutil
 import stat
 import sys
@@ -29,23 +30,33 @@ def project_root(extracted: Path) -> Path:
     if (extracted / "pubspec.yaml").is_file():
         return extracted
 
-    candidates = [
-        path
-        for path in extracted.iterdir()
-        if path.is_dir()
-        and ((path / "pubspec.yaml").is_file() or (path / "lib").is_dir())
-    ]
+    candidates = []
+    for pubspec in extracted.rglob("pubspec.yaml"):
+        candidates.append(pubspec.parent)
     if len(candidates) == 1:
         return candidates[0]
+
+    if len(candidates) > 1:
+        fail("ZIP contains multiple Flutter projects; include exactly one pubspec.yaml")
 
     return extracted
 
 
 def copy_tree(source: Path, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
+    protected = {
+        ".git",
+        ".github",
+        "updates",
+        "build",
+        ".dart_tool",
+        ".gradle",
+        "node_modules",
+        "__pycache__",
+    }
     for item in source.iterdir():
         relative = item.relative_to(source)
-        if relative.parts and relative.parts[0] in {".git", ".github", "updates"}:
+        if relative.parts and relative.parts[0] in protected:
             continue
 
         target = destination / relative
@@ -58,6 +69,29 @@ def copy_tree(source: Path, destination: Path) -> None:
             if target.is_dir():
                 shutil.rmtree(target)
             shutil.copy2(item, target)
+
+
+def apply_manifest(root: Path, repository: Path) -> None:
+    manifest = root / "update_manifest.json"
+    if not manifest.is_file():
+        return
+
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        fail(f"Invalid update_manifest.json: {exc}")
+
+    for name in data.get("delete", []):
+        if not isinstance(name, str):
+            fail("update_manifest.json 'delete' entries must be strings")
+        relative = safe_relative_path(name)
+        if relative.parts and relative.parts[0] in {".git", ".github", "updates"}:
+            fail(f"Manifest cannot delete protected path: {name}")
+        target = repository / relative
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.is_file() or target.is_symlink():
+            target.unlink()
 
 
 def main() -> None:
@@ -78,7 +112,13 @@ def main() -> None:
             fail(f"Update contains too many entries ({len(infos)})")
 
         total_size = 0
+        seen_names = set()
         for info in infos:
+            relative_name = safe_relative_path(info.filename).as_posix()
+            if relative_name in seen_names:
+                fail(f"Duplicate ZIP entry: {info.filename}")
+            seen_names.add(relative_name)
+
             mode = (info.external_attr >> 16) & 0xFFFF
             if stat.S_ISLNK(mode):
                 fail(f"Symbolic links are not allowed in updates: {info.filename}")
@@ -106,7 +146,11 @@ def main() -> None:
                 shutil.copyfileobj(source, output)
 
     root = project_root(extracted)
+    apply_manifest(root, repository)
     copy_tree(root, repository)
+    manifest = repository / "update_manifest.json"
+    if manifest.is_file():
+        manifest.unlink()
     shutil.rmtree(extracted)
     print(root)
 
