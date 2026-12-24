@@ -5,7 +5,7 @@ import 'dart:typed_data';
 class WaslProtocol {
   static const int discoveryPort = 45454;
   static const int controlPort = 45455;
-  static const String discoveryMagic = 'WASLLINK_V5';
+  static const String discoveryMagic = 'WASLLINK_V6';
 
   // أنواع الإطارات الثنائية
   static const int framePhoneScreenshot = 1;
@@ -13,6 +13,8 @@ class WaslProtocol {
   static const int framePcScreenshot = 3;
   static const int frameFileToPhone = 4;
   static const int frameFileToPc = 5;
+  static const int frameTvScreenshot = 6;
+  static const int frameTvLive = 7;
 
   // المصادقة والربط الدائم والفحص الشامل
   static const String cmdAuth = 'auth';
@@ -61,6 +63,19 @@ class WaslProtocol {
   static const String cmdPhoneScreenshot = 'phone_screenshot';
   static const String cmdPhoneStreamStart = 'phone_stream_start';
   static const String cmdPhoneStreamStop = 'phone_stream_stop';
+  static const String cmdStreamError = 'stream_error';
+  static const String cmdStreamReady = 'stream_ready';
+  static const String cmdTvRemoteKey = 'tv_remote_key';
+  static const String cmdTvOpenUrl = 'tv_open_url';
+  static const String cmdTvNotify = 'tv_notify';
+  static const String cmdTvScreenshot = 'tv_screenshot';
+  static const String cmdTvStreamStart = 'tv_stream_start';
+  static const String cmdTvStreamStop = 'tv_stream_stop';
+  static const String cmdTvMirrorClose = 'tv_mirror_close';
+  static const String cmdHomeScene = 'home_scene';
+  static const String cmdClipboardBroadcast = 'clipboard_broadcast';
+  static const String cmdPcSpeakTts = 'pc_speak_tts';
+  static const String cmdSilenceAll = 'silence_all';
   static const String cmdPhoneFocusGuard = 'phone_focus_guard';
   static const String cmdPhoneLockGuard = 'phone_lock_guard';
 

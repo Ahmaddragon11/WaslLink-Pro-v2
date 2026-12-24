@@ -17,6 +17,7 @@ class WaslSession {
   bool authenticated = false;
   String peerName = 'جهاز متصل';
   String peerId = '';
+  String peerRole = 'phone'; // pc | phone | tv
 
   WaslSession(this.socket, this.remoteIp);
 
@@ -39,10 +40,10 @@ class WaslSession {
   }
 }
 
-/// محرك الشبكة الدائم v4.0 — ربط مستمر لأيام وأسابيع مع تحديث تلقائي للـ IP عبر UDP
+/// محرك الشبكة متعدد الأجهزة Home v6.0 — يربط 3 أجهزة معاً (PC + Phone + TV) بثبات دائم
 class WaslNetworkEngine {
   final WaslConfigStore config;
-  final String deviceRole;
+  final String deviceRole; // pc | phone | tv
 
   HttpServer? _server;
   RawDatagramSocket? _udpSocket;
@@ -51,14 +52,12 @@ class WaslNetworkEngine {
   Timer? _pingTimer;
   Timer? _reconnectTimer;
 
-  WaslSession? _activeClientSession;
-  WaslSession? _connectedServerSession;
-
-  String? _targetIp;
-  String? _targetPin;
+  // جلسات متعددة نشطة في نفس الوقت مفتاحها deviceId
+  final Map<String, WaslSession> _peers = {};
+  final Set<String> _connectingIps = {};
   bool _manualDisconnect = false;
-  bool _connectingNow = false;
   int _lastPingSentMs = 0;
+
   static const int _maxBinaryFrameBytes = 20 * 1024 * 1024;
   final Map<String, int> _failedAuthCount = {};
   final Map<String, DateTime> _lockedUntil = {};
@@ -77,31 +76,44 @@ class WaslNetworkEngine {
       StreamController.broadcast();
   final StreamController<String> _logCtrl = StreamController.broadcast();
   final StreamController<bool> _connectionCtrl = StreamController.broadcast();
+  final StreamController<List<WaslSession>> _peersCtrl =
+      StreamController.broadcast();
   final StreamController<int> _latencyCtrl = StreamController.broadcast();
 
   Stream<List<DiscoveredDevice>> get discoveredDevices => _devicesCtrl.stream;
   Stream<String> get logs => _logCtrl.stream;
   Stream<bool> get connectionState => _connectionCtrl.stream;
+  Stream<List<WaslSession>> get connectedPeersStream => _peersCtrl.stream;
   Stream<int> get latencyMs => _latencyCtrl.stream;
 
   bool get isServerRunning => _server != null;
-  bool get isConnectedAsClient =>
-      _connectedServerSession != null &&
-      _connectedServerSession!.socket.readyState == WebSocket.open;
-  bool get hasConnectedPeer =>
-      (_activeClientSession != null && _activeClientSession!.authenticated) ||
-      isConnectedAsClient;
+  List<WaslSession> get connectedPeers => _peers.values
+      .where((s) => s.authenticated && s.socket.readyState == WebSocket.open)
+      .toList();
 
-  WaslSession? get currentSession =>
-      _connectedServerSession ?? _activeClientSession;
+  bool get hasConnectedPeer => connectedPeers.isNotEmpty;
+  bool isRoleConnected(String role) => connectedPeers.any((s) => s.peerRole == role);
 
-  String get peerName =>
-      currentSession?.peerName ?? config.trustedPeerName ?? '';
+  WaslSession? sessionForRole(String role) {
+    for (final s in connectedPeers) {
+      if (s.peerRole == role) return s;
+    }
+    return null;
+  }
+
+  WaslSession? get currentSession => connectedPeers.isNotEmpty ? connectedPeers.first : null;
+  String get peerName => currentSession?.peerName ?? config.trustedPeerName ?? '';
 
   JsonCommandHandler? onCommand;
   BinaryFrameHandler? onFrame;
 
   WaslNetworkEngine({required this.config, required this.deviceRole});
+
+  void _emitPeers() {
+    final active = connectedPeers;
+    if (!_peersCtrl.isClosed) _peersCtrl.add(active);
+    if (!_connectionCtrl.isClosed) _connectionCtrl.add(active.isNotEmpty);
+  }
 
   void _log(String msg) {
     final now = DateTime.now();
@@ -130,20 +142,28 @@ class WaslNetworkEngine {
 
   Future<void> startServer({int port = WaslProtocol.controlPort}) async {
     if (_server != null) return;
-    _server = await HttpServer.bind(InternetAddress.anyIPv4, port);
-    _log('الخادم الدائم نشط على المنفذ $port (الرمز: ${config.fixedPin})');
+    try {
+      _server = await HttpServer.bind(
+        InternetAddress.anyIPv4,
+        port,
+        shared: true,
+      );
+      _log('الخادم نشط على المنفذ $port');
+    } catch (e) {
+      _log('تعذر فتح المنفذ $port: $e');
+      return;
+    }
 
     _server!.listen((HttpRequest request) async {
       if (!WebSocketTransformer.isUpgradeRequest(request)) {
         request.response
           ..statusCode = HttpStatus.ok
-          ..write('WaslLink Apex v4.0 Persistent Node')
+          ..write('WaslLink Home v6.0 Node ($deviceRole)')
           ..close();
         return;
       }
 
-      final remoteIp =
-          request.connectionInfo?.remoteAddress.address ?? 'unknown';
+      final remoteIp = request.connectionInfo?.remoteAddress.address ?? 'unknown';
       final ws = await WebSocketTransformer.upgrade(request);
       ws.pingInterval = const Duration(seconds: 6);
       final session = WaslSession(ws, remoteIp);
@@ -159,8 +179,9 @@ class WaslNetworkEngine {
               if (type == WaslProtocol.cmdAuth) {
                 final pin = msg['pin']?.toString() ?? '';
                 final token = msg['trust_token']?.toString() ?? '';
-                final peerId = msg['device_id']?.toString() ?? '';
+                final peerId = msg['device_id']?.toString() ?? remoteIp;
                 final peerName = msg['device_name']?.toString() ?? 'جهاز متصل';
+                final peerRole = msg['role']?.toString() ?? 'phone';
 
                 final lockExp = _lockedUntil[remoteIp];
                 if (lockExp != null && DateTime.now().isBefore(lockExp)) {
@@ -168,24 +189,33 @@ class WaslNetworkEngine {
                   await session.close();
                   return;
                 }
+
+                final knownToken = config.savedPeers[peerRole]?['token'] ?? config.trustedPeerToken;
                 final validByPin = pin.isNotEmpty && _constTimeEquals(pin, config.fixedPin);
                 final validByTrust = token.isNotEmpty &&
-                    config.trustedPeerToken != null &&
-                    _constTimeEquals(token, config.trustedPeerToken!);
+                    ((config.trustedPeerToken != null && _constTimeEquals(token, config.trustedPeerToken!)) ||
+                        (knownToken != null && _constTimeEquals(token, knownToken)));
 
                 if (validByPin || validByTrust) {
                   _failedAuthCount.remove(remoteIp);
                   _lockedUntil.remove(remoteIp);
                   session.authenticated = true;
-                  session.peerName = peerName;
                   session.peerId = peerId;
-                  await _activeClientSession?.close();
-                  _activeClientSession = session;
+                  session.peerName = peerName;
+                  session.peerRole = peerRole;
+
+                  final old = _peers[peerId];
+                  if (old != null && old != session) await old.close();
+                  _peers[peerId] = session;
 
                   final issuedToken = config.ensureTrustedToken();
-                  config.trustedPeerId = peerId;
-                  config.trustedPeerName = peerName;
-                  config.trustedPeerIp = remoteIp;
+                  config.rememberPeer(
+                    role: peerRole,
+                    id: peerId,
+                    name: peerName,
+                    ip: remoteIp,
+                    token: issuedToken,
+                  );
                   await config.save();
 
                   session.sendJson(WaslProtocol.cmdAuthOk, {
@@ -194,20 +224,17 @@ class WaslNetworkEngine {
                     'role': deviceRole,
                     'trust_token': issuedToken,
                   });
-                  _connectionCtrl.add(true);
-                  _log(validByTrust
-                      ? 'إعادة ربط تلقائي دائم مع $peerName ($remoteIp)'
-                      : 'تم توثيق الربط الدائم مع $peerName ($remoteIp)');
+                  _emitPeers();
+                  _startPingLoop();
+                  _log('متصل: $peerName ($peerRole)');
                 } else {
                   final fails = (_failedAuthCount[remoteIp] ?? 0) + 1;
                   _failedAuthCount[remoteIp] = fails;
                   if (fails >= 5) {
                     _lockedUntil[remoteIp] = DateTime.now().add(const Duration(seconds: 60));
                   }
-                  session.sendJson(WaslProtocol.cmdAuthFail,
-                      {'reason': 'رمز PIN أو مفتاح الثقة غير صحيح'});
+                  session.sendJson(WaslProtocol.cmdAuthFail, {'reason': 'رمز PIN غير صحيح'});
                   await session.close();
-                  _log('تم رفض اتصال غير مصرح به من $remoteIp');
                 }
               }
               return;
@@ -220,24 +247,22 @@ class WaslNetworkEngine {
             if (onCommand != null) await onCommand!(msg, session);
           } else if (data is List<int> && session.authenticated) {
             if (data.length > _maxBinaryFrameBytes) return;
-            final unpacked =
-                WaslProtocol.unpackFrame(Uint8List.fromList(data));
+            final unpacked = WaslProtocol.unpackFrame(Uint8List.fromList(data));
             if (unpacked != null && onFrame != null) {
               onFrame!(unpacked.kind, unpacked.bytes, session);
             }
           }
         },
         onDone: () {
-          if (_activeClientSession == session) {
-            _activeClientSession = null;
-            _connectionCtrl.add(false);
-            _log('انقطع الاتصال مؤقتاً مع ${session.peerName}');
+          if (_peers[session.peerId] == session) {
+            _peers.remove(session.peerId);
+            _emitPeers();
           }
         },
         onError: (_) {
-          if (_activeClientSession == session) {
-            _activeClientSession = null;
-            _connectionCtrl.add(false);
+          if (_peers[session.peerId] == session) {
+            _peers.remove(session.peerId);
+            _emitPeers();
           }
         },
       );
@@ -278,19 +303,12 @@ class WaslNetworkEngine {
               );
               _emitDiscovered();
 
-              if (config.autoReconnect &&
-                  !_manualDisconnect &&
-                  !isServerRunning &&
-                  !isConnectedAsClient &&
-                  config.trustedPeerId != null &&
-                  devId == config.trustedPeerId) {
-                if (_targetIp != ip) {
-                  _targetIp = ip;
-                  config.trustedPeerIp = ip;
-                  config.save();
-                  _log('تم رصد الجهاز الموثّق ($name) على IP جديد: $ip');
+              // إعادة ربط تلقائي لأي جهاز محفوظ (هاتف أو تلفاز أو كمبيوتر) بمجرد ظهوره
+              if (config.autoReconnect && !_manualDisconnect && !isRoleConnected(role)) {
+                final saved = config.savedPeers[role];
+                if (saved != null && saved['id'] == devId && (saved['token'] ?? '').isNotEmpty) {
+                  connectToPeer(ip: ip, pin: '', roleHint: role, silent: true);
                 }
-                _attemptSilentReconnect();
               }
             }
           }
@@ -298,14 +316,10 @@ class WaslNetworkEngine {
       } catch (_) {}
     }
 
-    _pruneTimer ??= Timer.periodic(const Duration(seconds: 8), (_) {
-      _emitDiscovered();
-    });
+    _pruneTimer ??= Timer.periodic(const Duration(seconds: 8), (_) => _emitDiscovered());
 
     if (advertiseSelf && _beaconTimer == null) {
-      _beaconTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-        _sendBeacon();
-      });
+      _beaconTimer = Timer.periodic(const Duration(seconds: 2), (_) => _sendBeacon());
       _sendBeacon();
     }
   }
@@ -325,81 +339,67 @@ class WaslNetworkEngine {
 
   void _emitDiscovered() {
     final now = DateTime.now();
-    _discovered
-        .removeWhere((_, d) => now.difference(d.lastSeen).inSeconds > 15);
-    if (!_devicesCtrl.isClosed) {
-      _devicesCtrl.add(_discovered.values.toList());
-    }
+    _discovered.removeWhere((_, d) => now.difference(d.lastSeen).inSeconds > 15);
+    if (!_devicesCtrl.isClosed) _devicesCtrl.add(_discovered.values.toList());
   }
 
   void _startPingLoop() {
     _pingTimer?.cancel();
     _pingTimer = Timer.periodic(const Duration(seconds: 4), (_) {
-      if (isConnectedAsClient) {
+      final first = currentSession;
+      if (first != null) {
         _lastPingSentMs = DateTime.now().millisecondsSinceEpoch;
-        _connectedServerSession?.sendJson(WaslProtocol.cmdPing);
+        first.sendJson(WaslProtocol.cmdPing);
       }
     });
   }
 
   void _scheduleAutoReconnect() {
-    if (_manualDisconnect || !config.autoReconnect || isServerRunning) return;
-    _reconnectTimer?.cancel();
-    _reconnectTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (isConnectedAsClient || _manualDisconnect || isServerRunning) {
-        _reconnectTimer?.cancel();
-        return;
+    if (_manualDisconnect || !config.autoReconnect) return;
+    _reconnectTimer ??= Timer.periodic(const Duration(seconds: 6), (_) {
+      if (_manualDisconnect) return;
+      for (final entry in config.savedPeers.entries) {
+        final role = entry.key;
+        final ip = entry.value['ip'] ?? '';
+        final tok = entry.value['token'] ?? '';
+        if (!isRoleConnected(role) && ip.isNotEmpty && tok.isNotEmpty) {
+          connectToPeer(ip: ip, pin: '', roleHint: role, silent: true);
+        }
       }
-      _attemptSilentReconnect();
     });
-  }
-
-  Future<void> _attemptSilentReconnect() async {
-    if (_connectingNow || isConnectedAsClient || _manualDisconnect) return;
-    final ip = _targetIp ?? config.trustedPeerIp;
-    if (ip == null || ip.isEmpty) return;
-    if ((_targetPin == null || _targetPin!.isEmpty) &&
-        (config.trustedPeerToken == null || config.trustedPeerToken!.isEmpty)) {
-      return;
-    }
-    await connectToPeer(ip: ip, pin: _targetPin ?? '', silent: true);
   }
 
   Future<void> autoConnectSavedPeer() async {
     if (!config.autoReconnect) return;
-    if (config.trustedPeerIp != null && config.trustedPeerToken != null) {
-      _manualDisconnect = false;
-      _targetIp = config.trustedPeerIp;
-      final ok = await connectToPeer(
-        ip: config.trustedPeerIp!,
-        pin: '',
-        silent: true,
-      );
-      if (!ok) _scheduleAutoReconnect();
+    _manualDisconnect = false;
+    for (final entry in config.savedPeers.entries) {
+      final ip = entry.value['ip'] ?? '';
+      final tok = entry.value['token'] ?? '';
+      if (ip.isNotEmpty && tok.isNotEmpty) {
+        unawaited(connectToPeer(ip: ip, pin: '', roleHint: entry.key, silent: true));
+      }
     }
+    _scheduleAutoReconnect();
   }
 
   Future<bool> connectToPeer({
     required String ip,
     required String pin,
+    String? roleHint,
     int port = WaslProtocol.controlPort,
     bool silent = false,
   }) async {
-    if (_connectingNow) return false;
-    _connectingNow = true;
+    final cleanIp = ip.trim();
+    if (cleanIp.isEmpty || _connectingIps.contains(cleanIp)) return false;
+    _connectingIps.add(cleanIp);
     _manualDisconnect = false;
-    _targetIp = ip;
-    if (pin.trim().isNotEmpty) _targetPin = pin.trim();
-
-    await _closeClientOnly();
     final completer = Completer<bool>();
 
     try {
-      if (!silent) _log('جاري الربط الدائم مع $ip:$port ...');
-      final ws = await WebSocket.connect('ws://$ip:$port')
+      final ws = await WebSocket.connect('ws://$cleanIp:$port')
           .timeout(const Duration(seconds: 5));
       ws.pingInterval = const Duration(seconds: 6);
-      final session = WaslSession(ws, ip);
+      final session = WaslSession(ws, cleanIp);
 
       ws.listen(
         (dynamic data) async {
@@ -410,36 +410,37 @@ class WaslNetworkEngine {
 
             if (type == WaslProtocol.cmdAuthOk) {
               session.authenticated = true;
-              session.peerName =
-                  msg['device_name']?.toString() ?? 'جهاز متصل';
-              session.peerId = msg['device_id']?.toString() ?? '';
-              _connectedServerSession = session;
-              _reconnectTimer?.cancel();
+              session.peerId = msg['device_id']?.toString() ?? cleanIp;
+              session.peerName = msg['device_name']?.toString() ?? 'جهاز متصل';
+              session.peerRole = msg['role']?.toString() ?? roleHint ?? 'phone';
 
-              config.trustedPeerId = session.peerId;
-              config.trustedPeerName = session.peerName;
-              config.trustedPeerIp = ip;
-              if (msg['trust_token'] != null) {
-                config.trustedPeerToken = msg['trust_token'].toString();
-              }
+              final old = _peers[session.peerId];
+              if (old != null && old != session) await old.close();
+              _peers[session.peerId] = session;
+
+              final tok = msg['trust_token']?.toString() ?? config.trustedPeerToken ?? '';
+              config.rememberPeer(
+                role: session.peerRole,
+                id: session.peerId,
+                name: session.peerName,
+                ip: cleanIp,
+                token: tok,
+              );
               await config.save();
 
-              _connectionCtrl.add(true);
+              _emitPeers();
               _startPingLoop();
-              _log('متصل بشكل دائم مع ${session.peerName} ($ip)');
               if (!completer.isCompleted) completer.complete(true);
               return;
             }
             if (type == WaslProtocol.cmdAuthFail) {
-              if (!silent) _log('فشل التحقق: ${msg['reason'] ?? 'رمز خاطئ'}');
               if (!completer.isCompleted) completer.complete(false);
               await session.close();
               return;
             }
             if (type == WaslProtocol.cmdPong) {
               if (_lastPingSentMs > 0 && !_latencyCtrl.isClosed) {
-                final diff =
-                    DateTime.now().millisecondsSinceEpoch - _lastPingSentMs;
+                final diff = DateTime.now().millisecondsSinceEpoch - _lastPingSentMs;
                 _latencyCtrl.add(diff.clamp(1, 9999));
               }
               return;
@@ -447,39 +448,37 @@ class WaslNetworkEngine {
             if (onCommand != null) await onCommand!(msg, session);
           } else if (data is List<int>) {
             if (data.length > _maxBinaryFrameBytes) return;
-            final unpacked =
-                WaslProtocol.unpackFrame(Uint8List.fromList(data));
+            final unpacked = WaslProtocol.unpackFrame(Uint8List.fromList(data));
             if (unpacked != null && onFrame != null) {
               onFrame!(unpacked.kind, unpacked.bytes, session);
             }
           }
         },
         onDone: () {
-          if (_connectedServerSession == session) {
-            _pingTimer?.cancel();
-            _connectedServerSession = null;
-            _connectionCtrl.add(false);
-            if (!_manualDisconnect) {
-              _log('انقطع الاتصال — جاري إعادة الربط التلقائي...');
-              _scheduleAutoReconnect();
-            }
+          if (_peers[session.peerId] == session) {
+            _peers.remove(session.peerId);
+            _emitPeers();
+            if (!_manualDisconnect) _scheduleAutoReconnect();
           }
           if (!completer.isCompleted) completer.complete(false);
         },
         onError: (_) {
-          if (_connectedServerSession == session) {
-            _pingTimer?.cancel();
-            _connectedServerSession = null;
-            _connectionCtrl.add(false);
+          if (_peers[session.peerId] == session) {
+            _peers.remove(session.peerId);
+            _emitPeers();
             if (!_manualDisconnect) _scheduleAutoReconnect();
           }
           if (!completer.isCompleted) completer.complete(false);
         },
       );
 
+      final trustToken = (roleHint != null ? config.savedPeers[roleHint]?['token'] : null) ??
+          config.trustedPeerToken ??
+          '';
+
       session.sendJson(WaslProtocol.cmdAuth, {
         'pin': pin.trim(),
-        'trust_token': config.trustedPeerToken ?? '',
+        'trust_token': trustToken,
         'device_id': config.deviceId,
         'device_name': config.deviceName,
         'role': deviceRole,
@@ -487,59 +486,85 @@ class WaslNetworkEngine {
 
       final ok = await completer.future
           .timeout(const Duration(seconds: 5), onTimeout: () => false);
-      _connectingNow = false;
-      if (!ok && !_manualDisconnect) _scheduleAutoReconnect();
+      _connectingIps.remove(cleanIp);
       return ok;
     } catch (_) {
-      _connectingNow = false;
-      if (!_manualDisconnect) _scheduleAutoReconnect();
+      _connectingIps.remove(cleanIp);
       return false;
     }
   }
 
+  /// إرسال أمر لجهاز محدد حسب دوره ('phone' | 'tv' | 'pc')، أو الأول المتاح إذا لم يُحدد
+  bool sendToRole(String role, String type, [Map<String, dynamic>? data]) {
+    final s = sessionForRole(role);
+    if (s == null) return false;
+    s.sendJson(type, data);
+    return true;
+  }
+
+  void sendFrameToRole(String role, int frameKind, Uint8List payload) {
+    sessionForRole(role)?.sendFrame(frameKind, payload);
+  }
+
+  void broadcastCommand(String type, [Map<String, dynamic>? data]) {
+    for (final s in connectedPeers) {
+      s.sendJson(type, data);
+    }
+  }
+
   void sendCommand(String type, [Map<String, dynamic>? data]) {
-    currentSession?.sendJson(type, data);
+    final target = currentSession;
+    target?.sendJson(type, data);
   }
 
   void sendFrame(int frameKind, Uint8List payload) {
-    currentSession?.sendFrame(frameKind, payload);
+    for (final s in connectedPeers) {
+      s.sendFrame(frameKind, payload);
+    }
   }
 
-  Future<void> _closeClientOnly() async {
-    _pingTimer?.cancel();
-    await _connectedServerSession?.close();
-    _connectedServerSession = null;
+  Future<void> forgetPeer(String role) async {
+    config.savedPeers.remove(role);
+    await config.save();
+    for (final s in connectedPeers.where((p) => p.peerRole == role).toList()) {
+      _peers.remove(s.peerId);
+      await s.close();
+    }
+    _emitPeers();
   }
 
-  Future<void> disconnectClient({bool manual = true}) async {
+  Future<void> disconnectAll({bool manual = true}) async {
     if (manual) {
       _manualDisconnect = true;
       _reconnectTimer?.cancel();
+      _reconnectTimer = null;
     }
-    await _closeClientOnly();
-    _connectionCtrl.add(false);
+    _pingTimer?.cancel();
+    for (final s in _peers.values.toList()) {
+      await s.close();
+    }
+    _peers.clear();
+    _emitPeers();
   }
 
   Future<void> stopServer() async {
     _beaconTimer?.cancel();
     _beaconTimer = null;
-    await _activeClientSession?.close();
-    _activeClientSession = null;
     await _server?.close(force: true);
     _server = null;
-    _connectionCtrl.add(false);
   }
 
   Future<void> dispose() async {
     _pruneTimer?.cancel();
     _reconnectTimer?.cancel();
-    await disconnectClient(manual: true);
+    await disconnectAll(manual: true);
     await stopServer();
     _udpSocket?.close();
     _udpSocket = null;
     await _devicesCtrl.close();
     await _logCtrl.close();
     await _connectionCtrl.close();
+    await _peersCtrl.close();
     await _latencyCtrl.close();
   }
 }

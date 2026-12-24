@@ -2,21 +2,23 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-/// مخزن الإعدادات الدائم Infinity v5.0
+/// مخزن الإعدادات الدائم Home v6.0 — يحفظ 3 أجهزة (كمبيوتر + هاتف + تلفاز) وإعدادات الأداء
 class WaslConfigStore {
   String deviceId;
   String deviceName;
   String fixedPin;
+  String deviceMode; // auto | phone | tv
   String accentKey; // cyan | indigo | gold | emerald | crimson | violet
-  String glassIntensity; // low | medium | high
-  bool liteMode; // وضع الأداء الخفيف لأجهزة 2GB/4GB RAM
-  double touchSensitivity; // 0.8 .. 3.5
+  bool glassEffects; // false افتراضياً لأعلى سرعة وأقل استهلاك رام
+  double touchSensitivity;
   String? savedUnlockPin;
   String? savedUnlockPattern;
   String? trustedPeerId;
   String? trustedPeerName;
   String? trustedPeerIp;
   String? trustedPeerToken;
+  // حفظ متعدد الأجهزة (phone, tv, pc)
+  Map<String, Map<String, String>> savedPeers;
   bool autoReconnect;
   List<String> quickMessages;
 
@@ -24,9 +26,9 @@ class WaslConfigStore {
     required this.deviceId,
     required this.deviceName,
     required this.fixedPin,
+    this.deviceMode = 'auto',
     this.accentKey = 'cyan',
-    this.glassIntensity = 'medium',
-    this.liteMode = false,
+    this.glassEffects = false,
     this.touchSensitivity = 1.65,
     this.savedUnlockPin,
     this.savedUnlockPattern,
@@ -34,12 +36,14 @@ class WaslConfigStore {
     this.trustedPeerName,
     this.trustedPeerIp,
     this.trustedPeerToken,
+    Map<String, Map<String, String>>? savedPeers,
     this.autoReconnect = true,
     List<String>? quickMessages,
-  }) : quickMessages = quickMessages ??
+  })  : savedPeers = savedPeers ?? {},
+        quickMessages = quickMessages ??
             [
-              'أمي، أحتاج الهاتف لدقيقة من فضلك',
-              'انتهى وقت الهاتف حالياً، شكراً لتفهمك',
+              'أحتاج الهاتف لدقيقة من فضلك',
+              'انتهى الوقت المحدد، شكراً لتفهمك',
               'يرجى الانتباه للرسالة من الكمبيوتر',
             ];
 
@@ -65,7 +69,7 @@ class WaslConfigStore {
     }
     final dir = Directory(baseDir);
     if (!await dir.exists()) await dir.create(recursive: true);
-    return File('${dir.path}${Platform.pathSeparator}config_v5.json');
+    return File('${dir.path}${Platform.pathSeparator}config_v6.json');
   }
 
   static Future<WaslConfigStore> load({required String defaultName}) async {
@@ -74,13 +78,21 @@ class WaslConfigStore {
       if (await f.exists()) {
         final raw = jsonDecode(await f.readAsString());
         if (raw is Map<String, dynamic>) {
+          final sp = <String, Map<String, String>>{};
+          if (raw['savedPeers'] is Map) {
+            (raw['savedPeers'] as Map).forEach((k, v) {
+              if (v is Map) {
+                sp[k.toString()] = v.map((ek, ev) => MapEntry(ek.toString(), ev.toString()));
+              }
+            });
+          }
           return WaslConfigStore(
             deviceId: raw['deviceId']?.toString() ?? _randomHex(16),
             deviceName: raw['deviceName']?.toString() ?? defaultName,
             fixedPin: raw['fixedPin']?.toString() ?? _randomPin(),
+            deviceMode: raw['deviceMode']?.toString() ?? 'auto',
             accentKey: raw['accentKey']?.toString() ?? 'cyan',
-            glassIntensity: raw['glassIntensity']?.toString() ?? 'medium',
-            liteMode: raw['liteMode'] == true,
+            glassEffects: raw['glassEffects'] == true,
             touchSensitivity: (raw['touchSensitivity'] as num?)?.toDouble() ?? 1.65,
             savedUnlockPin: raw['savedUnlockPin']?.toString(),
             savedUnlockPattern: raw['savedUnlockPattern']?.toString(),
@@ -88,6 +100,7 @@ class WaslConfigStore {
             trustedPeerName: raw['trustedPeerName']?.toString(),
             trustedPeerIp: raw['trustedPeerIp']?.toString(),
             trustedPeerToken: raw['trustedPeerToken']?.toString(),
+            savedPeers: sp,
             autoReconnect: raw['autoReconnect'] != false,
             quickMessages: (raw['quickMessages'] as List<dynamic>?)
                 ?.map((e) => e.toString())
@@ -106,6 +119,26 @@ class WaslConfigStore {
     return fresh;
   }
 
+  void rememberPeer({
+    required String role,
+    required String id,
+    required String name,
+    required String ip,
+    required String token,
+  }) {
+    savedPeers[role] = {
+      'id': id,
+      'name': name,
+      'ip': ip,
+      'token': token,
+      'role': role,
+    };
+    trustedPeerId = id;
+    trustedPeerName = name;
+    trustedPeerIp = ip;
+    trustedPeerToken = token;
+  }
+
   Future<void> save() async {
     try {
       final f = await _configFile();
@@ -113,9 +146,9 @@ class WaslConfigStore {
         'deviceId': deviceId,
         'deviceName': deviceName,
         'fixedPin': fixedPin,
+        'deviceMode': deviceMode,
         'accentKey': accentKey,
-        'glassIntensity': glassIntensity,
-        'liteMode': liteMode,
+        'glassEffects': glassEffects,
         'touchSensitivity': touchSensitivity,
         'savedUnlockPin': savedUnlockPin,
         'savedUnlockPattern': savedUnlockPattern,
@@ -123,6 +156,7 @@ class WaslConfigStore {
         'trustedPeerName': trustedPeerName,
         'trustedPeerIp': trustedPeerIp,
         'trustedPeerToken': trustedPeerToken,
+        'savedPeers': savedPeers,
         'autoReconnect': autoReconnect,
         'quickMessages': quickMessages,
       }));

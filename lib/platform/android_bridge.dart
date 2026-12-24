@@ -373,4 +373,14 @@ class AndroidBridge {
     if (!Platform.isAndroid) return null;
     return await _channel.invokeMethod<String>('saveReceivedFile', {'name': name, 'b64': b64});
   }
+
+  static Future<bool> isTvDevice() async {
+    if (!Platform.isAndroid) return false;
+    return (await _channel.invokeMethod<bool>('isTvDevice')) ?? false;
+  }
+
+  static Future<bool> tvRemoteKey(String key) async {
+    if (!Platform.isAndroid) return false;
+    return (await _channel.invokeMethod<bool>('tvRemoteKey', {'key': key})) ?? false;
+  }
 }

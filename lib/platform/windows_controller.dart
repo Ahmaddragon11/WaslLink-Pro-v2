@@ -196,27 +196,31 @@ class WindowsController {
       return;
     }
     final safeB64 = base64Encode(utf8.encode(parsed.toString()));
-    await Process.run('powershell', [
-      '-NoProfile',
-      '-WindowStyle',
-      'Hidden',
-      '-Command',
-      '\$u = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("$safeB64")); Start-Process -FilePath \$u',
-    ]);
+    try {
+      await Process.run('powershell', [
+        '-NoProfile',
+        '-WindowStyle',
+        'Hidden',
+        '-Command',
+        '\$u = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("$safeB64")); Start-Process -FilePath \$u',
+      ]);
+    } catch (_) {}
   }
 
   Future<void> typeText(String text) async {
     if (!Platform.isWindows || text.isEmpty) return;
-    final b64 = base64Encode(utf8.encode(text));
-    await Process.run('powershell', [
-      '-NoProfile',
-      '-WindowStyle',
-      'Hidden',
-      '-Command',
-      'Set-Clipboard -Value ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("$b64")))',
-    ]);
-    await Future.delayed(const Duration(milliseconds: 65));
-    _comboKey(0x11, 0x56);
+    try {
+      final b64 = base64Encode(utf8.encode(text));
+      await Process.run('powershell', [
+        '-NoProfile',
+        '-WindowStyle',
+        'Hidden',
+        '-Command',
+        'Set-Clipboard -Value ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("$b64")))',
+      ]);
+      await Future.delayed(const Duration(milliseconds: 65));
+      _comboKey(0x11, 0x56);
+    } catch (_) {}
   }
 
   Future<void> powerAction(String action, {int delaySeconds = 10}) async {
@@ -291,5 +295,20 @@ Add-Type -AssemblyName System.Drawing
       }
     } catch (_) {}
     return null;
+  }
+
+  Future<void> speakText(String text) async {
+    if (!Platform.isWindows || text.trim().isEmpty) return;
+    final b64 = base64Encode(utf8.encode(text.trim()));
+    final script =
+        'Add-Type -AssemblyName System.Speech; '
+        '\$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; '
+        '\$s.Volume = 100; '
+        '\$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("$b64")); '
+        '\$s.Speak(\$t); '
+        '\$s.Dispose()';
+    try {
+      await Process.run('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script]);
+    } catch (_) {}
   }
 }

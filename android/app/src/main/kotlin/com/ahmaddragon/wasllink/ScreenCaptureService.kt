@@ -29,7 +29,7 @@ class ScreenCaptureService : Service() {
     companion object {
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_RESULT_DATA = "data"
-        private const val CHANNEL_ID = "wasllink_capture_channel"
+        private const val CHANNEL_ID = "wasllink_capture_channel_v6"
 
         @Volatile
         var instance: ScreenCaptureService? = null
@@ -37,10 +37,14 @@ class ScreenCaptureService : Service() {
         @Volatile
         var frameSink: EventChannel.EventSink? = null
 
+        @Volatile
+        var onStateChanged: ((Boolean, String?) -> Unit)? = null
+
         val isRunning: Boolean
-            get() = instance != null
+            get() = instance?.projection != null
     }
 
+    @Volatile
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
@@ -49,11 +53,12 @@ class ScreenCaptureService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var capWidth = 540
-    private var capHeight = 1120
+    private var capHeight = 960
     private var maxTargetWidth = 540
+    @Volatile
     private var streaming = false
-    private var minFrameIntervalMs = 166L
-    private var streamQuality = 48
+    private var minFrameIntervalMs = 180L
+    private var streamQuality = 46
     private var lastSentTimeMs = 0L
 
     @Volatile
@@ -65,15 +70,16 @@ class ScreenCaptureService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "وصل لينك إنفينيتي — مشاركة الشاشة",
+                "وصل لينك — بث الشاشة",
                 NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
         }
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("وصل لينك إنفينيتي جاهز للعرض")
-            .setContentText("اللقطة الصامتة والبث التفاعلي قيد الاستعداد")
+            .setContentTitle("وصل لينك: مشاركة الشاشة نشطة")
+            .setContentText("جاهز لإرسال اللقطة الصامتة والبث المباشر")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setOngoing(true)
             .setSilent(true)
             .build()
 
@@ -83,7 +89,8 @@ class ScreenCaptureService : Service() {
             } else {
                 startForeground(701, notif)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            onStateChanged?.invoke(false, "foreground_failed: ${e.message}")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -97,25 +104,48 @@ class ScreenCaptureService : Service() {
         }
 
         if (code != -1 && data != null) {
-            setupProjection(code, data)
-            instance = this
+            try {
+                val ok = setupProjection(code, data)
+                if (ok) {
+                    instance = this
+                    notifyState(true, null)
+                } else {
+                    notifyState(false, "projection_null")
+                    stopSelf()
+                }
+            } catch (e: Exception) {
+                notifyState(false, e.message ?: "projection_error")
+                stopSelf()
+            }
         }
         return START_NOT_STICKY
     }
 
-    private fun setupProjection(resultCode: Int, data: Intent) {
-        teardownProjection()
+    private fun notifyState(active: Boolean, err: String?) {
+        mainHandler.post {
+            onStateChanged?.invoke(active, err)
+            MainActivity.emitNativeEvent(
+                mapOf(
+                    "type" to "screen_capture_state",
+                    "active" to active,
+                    "error" to (err ?: "")
+                )
+            )
+        }
+    }
+
+    private fun setupProjection(resultCode: Int, data: Intent): Boolean {
+        teardownProjection(notify = false)
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val mp = mpm.getMediaProjection(resultCode, data) ?: return
+        val mp = mpm.getMediaProjection(resultCode, data) ?: return false
         projection = mp
 
         bgThread = HandlerThread("WaslCaptureThread").apply { start() }
         bgHandler = Handler(bgThread!!.looper)
 
-        // مطلوب إلزامياً في أندرويد 14+ قبل createVirtualDisplay
         mp.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
-                teardownProjection()
+                teardownProjection(notify = true)
                 stopSelf()
             }
         }, bgHandler)
@@ -125,17 +155,22 @@ class ScreenCaptureService : Service() {
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(dm)
 
-        val scale = if (dm.widthPixels > maxTargetWidth) maxTargetWidth.toDouble() / dm.widthPixels else 1.0
-        capWidth = (dm.widthPixels * scale).toInt().coerceAtLeast(320)
-        capHeight = (dm.heightPixels * scale).toInt().coerceAtLeast(480)
+        val wPx = dm.widthPixels.coerceAtLeast(320)
+        val hPx = dm.heightPixels.coerceAtLeast(320)
+        val scale = if (wPx > maxTargetWidth) maxTargetWidth.toDouble() / wPx else 1.0
+        // ضمان أبعاد زوجية لمحرك MediaProjection على شاشات الهواتف والتلفاز
+        capWidth = ((wPx * scale).toInt() / 2) * 2
+        capHeight = ((hPx * scale).toInt() / 2) * 2
+        if (capWidth < 320) capWidth = 320
+        if (capHeight < 240) capHeight = 240
 
-        imageReader = ImageReader.newInstance(capWidth, capHeight, PixelFormat.RGBA_8888, 2)
+        imageReader = ImageReader.newInstance(capWidth, capHeight, PixelFormat.RGBA_8888, 3)
         imageReader!!.setOnImageAvailableListener({ reader ->
             val now = System.currentTimeMillis()
             val shouldSendLive = streaming && (now - lastSentTimeMs >= minFrameIntervalMs)
-            val shouldCache = lastFrameCache == null || (now - lastSentTimeMs >= 350)
+            val shouldCache = lastFrameCache == null || (now - lastSentTimeMs >= 320)
             if (!shouldSendLive && !shouldCache) {
-                reader.acquireLatestImage()?.close()
+                try { reader.acquireLatestImage()?.close() } catch (_: Exception) {}
                 return@setOnImageAvailableListener
             }
             val jpg = extractJpeg(reader, streamQuality)
@@ -152,12 +187,13 @@ class ScreenCaptureService : Service() {
             "WaslLinkVirtualDisplay",
             capWidth,
             capHeight,
-            dm.densityDpi,
+            dm.densityDpi.coerceAtLeast(120),
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader!!.surface,
             null,
             bgHandler
         )
+        return virtualDisplay != null
     }
 
     private fun emitFrame(jpg: ByteArray) {
@@ -169,33 +205,34 @@ class ScreenCaptureService : Service() {
     }
 
     private fun extractJpeg(reader: ImageReader, quality: Int): ByteArray? {
-        val image = reader.acquireLatestImage() ?: return null
+        val image = try { reader.acquireLatestImage() } catch (_: Exception) { null } ?: return null
         try {
             val plane = image.planes[0]
-            val rowPadding = plane.rowStride - plane.pixelStride * capWidth
-            val rawBmp = Bitmap.createBitmap(
-                capWidth + rowPadding / plane.pixelStride,
-                capHeight,
-                Bitmap.Config.ARGB_8888
-            )
+            val pixelStride = plane.pixelStride.coerceAtLeast(1)
+            val rowPadding = plane.rowStride - pixelStride * capWidth
+            val bmpWidth = capWidth + (rowPadding / pixelStride).coerceAtLeast(0)
+            val rawBmp = Bitmap.createBitmap(bmpWidth, capHeight, Bitmap.Config.ARGB_8888)
             rawBmp.copyPixelsFromBuffer(plane.buffer)
-            val cropped = Bitmap.createBitmap(rawBmp, 0, 0, capWidth, capHeight)
-            rawBmp.recycle()
+            val cropped = if (bmpWidth != capWidth) {
+                Bitmap.createBitmap(rawBmp, 0, 0, capWidth, capHeight).also { rawBmp.recycle() }
+            } else {
+                rawBmp
+            }
             val out = ByteArrayOutputStream()
-            cropped.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(20, 85), out)
+            cropped.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(22, 82), out)
             cropped.recycle()
             return out.toByteArray()
         } catch (_: Exception) {
             return null
         } finally {
-            image.close()
+            try { image.close() } catch (_: Exception) {}
         }
     }
 
     fun updateConfig(fps: Int, quality: Int, maxWidth: Int) {
         minFrameIntervalMs = 1000L / fps.coerceIn(1, 15)
-        streamQuality = quality.coerceIn(20, 85)
-        maxTargetWidth = maxWidth.coerceIn(320, 1080)
+        streamQuality = quality.coerceIn(22, 82)
+        maxTargetWidth = maxWidth.coerceIn(320, 960)
     }
 
     fun captureSingleFrame(quality: Int = 55): ByteArray? {
@@ -210,17 +247,19 @@ class ScreenCaptureService : Service() {
         return lastFrameCache
     }
 
-    fun startStream(fps: Int = 5, quality: Int = 48, maxWidth: Int = 540) {
+    fun startStream(fps: Int = 5, quality: Int = 46, maxWidth: Int = 540): Boolean {
+        if (projection == null) return false
         updateConfig(fps, quality, maxWidth)
         streaming = true
         lastFrameCache?.let { emitFrame(it) }
+        return true
     }
 
     fun stopStream() {
         streaming = false
     }
 
-    private fun teardownProjection() {
+    private fun teardownProjection(notify: Boolean) {
         stopStream()
         try { virtualDisplay?.release() } catch (_: Exception) {}
         virtualDisplay = null
@@ -231,10 +270,12 @@ class ScreenCaptureService : Service() {
         try { bgThread?.quitSafely() } catch (_: Exception) {}
         bgThread = null
         bgHandler = null
+        if (notify) notifyState(false, null)
     }
 
     override fun onDestroy() {
-        teardownProjection()
+        val wasActive = projection != null
+        teardownProjection(notify = wasActive)
         if (instance === this) instance = null
         super.onDestroy()
     }

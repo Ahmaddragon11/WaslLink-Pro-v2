@@ -5,6 +5,8 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.UiModeManager
+import android.content.res.Configuration
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -237,7 +239,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
                             am.setStreamVolume(AudioManager.STREAM_MUSIC, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC), 0)
                         }
-                        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "wasl_${System.currentTimeMillis()}")
+                        try { tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "wasl_${System.currentTimeMillis()}") } catch (_: Exception) {}
                         result.success(true)
                     }
                     "setSystemAlarm" -> {
@@ -280,10 +282,10 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                     }
                     "startLiveStream" -> {
                         val fps = call.argument<Int>("fps") ?: 5
-                        val quality = call.argument<Int>("quality") ?: 48
+                        val quality = call.argument<Int>("quality") ?: 46
                         val maxWidth = call.argument<Int>("maxWidth") ?: 540
-                        ScreenCaptureService.instance?.startStream(fps, quality, maxWidth)
-                        result.success(ScreenCaptureService.isRunning)
+                        val started = ScreenCaptureService.instance?.startStream(fps, quality, maxWidth) ?: false
+                        result.success(started)
                     }
                     "stopLiveStream" -> {
                         ScreenCaptureService.instance?.stopStream()
@@ -529,6 +531,16 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                         val name = call.argument<String>("name") ?: "file.bin"
                         val b64 = call.argument<String>("b64") ?: ""
                         result.success(saveIncomingFile(name, b64))
+                    }
+                    "isTvDevice" -> {
+                        val uiMode = getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
+                        val isTv = uiMode.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+                            packageManager.hasSystemFeature("android.software.leanback")
+                        result.success(isTv)
+                    }
+                    "tvRemoteKey" -> {
+                        val key = call.argument<String>("key") ?: ""
+                        result.success(performTvRemoteAction(key))
                     }
                     else -> result.notImplemented()
                 }
@@ -888,13 +900,76 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                     putExtra("resultCode", resultCode)
                     putExtra("data", data)
                 }
+                val pending = pendingProjectionResult
+                pendingProjectionResult = null
+                var replied = false
+                ScreenCaptureService.onStateChanged = { active, _ ->
+                    if (!replied) {
+                        replied = true
+                        mainHandler.post { pending?.success(active) }
+                    }
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svc)
                 else startService(svc)
-                pendingProjectionResult?.success(true)
+                // مهلة أمان إذا تأخرت الخدمة في الرد
+                mainHandler.postDelayed({
+                    if (!replied) {
+                        replied = true
+                        pending?.success(ScreenCaptureService.isRunning)
+                    }
+                }, 2800L)
             } else {
-                pendingProjectionResult?.success(false)
+                val pending = pendingProjectionResult
+                pendingProjectionResult = null
+                pending?.success(false)
             }
-            pendingProjectionResult = null
+        }
+    }
+
+    private fun performTvRemoteAction(key: String): Boolean {
+        val acc = ControlAccessibilityService.instance
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        return when (key) {
+            "home" -> acc?.performGlobal(AccessibilityService.GLOBAL_ACTION_HOME) ?: false
+            "back" -> acc?.performGlobal(AccessibilityService.GLOBAL_ACTION_BACK) ?: false
+            "menu", "settings" -> {
+                try {
+                    startActivity(Intent(Settings.ACTION_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+                    true
+                } catch (_: Exception) { false }
+            }
+            "recents" -> acc?.performGlobal(AccessibilityService.GLOBAL_ACTION_RECENTS) ?: false
+            "up" -> acc?.swipeNormalized(0.5f, 0.65f, 0.5f, 0.35f, 160L) ?: false
+            "down" -> acc?.swipeNormalized(0.5f, 0.35f, 0.5f, 0.65f, 160L) ?: false
+            "left" -> acc?.swipeNormalized(0.65f, 0.5f, 0.35f, 0.5f, 160L) ?: false
+            "right" -> acc?.swipeNormalized(0.35f, 0.5f, 0.65f, 0.5f, 160L) ?: false
+            "ok" -> acc?.tapNormalized(0.5f, 0.5f, 60L) ?: false
+            "vol_up" -> { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI); true }
+            "vol_down" -> { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI); true }
+            "vol_mute" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+                } else {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                }
+                true
+            }
+            "play_pause" -> { sendMediaKey("play_pause"); true }
+            "next", "ch_up" -> { sendMediaKey("next"); true }
+            "prev", "ch_down" -> { sendMediaKey("prev"); true }
+            "youtube" -> launchPackage("com.google.android.youtube.tv") || launchPackage("com.google.android.youtube")
+            "netflix" -> launchPackage("com.netflix.ninja") || launchPackage("com.netflix.mediaclient")
+            "browser" -> {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com")).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+                    true
+                } catch (_: Exception) { false }
+            }
+            "power_sleep" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) acc?.performGlobal(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN) ?: false else false
+            "wake" -> {
+                if (acc != null) { acc.wakeScreen(); true } else { wakeScreenFallback(); true }
+            }
+            else -> false
         }
     }
 

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../core/auto_updater.dart';
 import '../core/config_store.dart';
 import '../core/network_engine.dart';
 import '../core/protocol.dart';
@@ -25,103 +26,167 @@ class PhoneDashboard extends StatefulWidget {
   State<PhoneDashboard> createState() => _PhoneDashboardState();
 }
 
-class _PhoneDashboardState extends State<PhoneDashboard> {
+class _PhoneDashboardState extends State<PhoneDashboard> with WidgetsBindingObserver {
   late final WaslNetworkEngine _net;
+  final List<StreamSubscription<dynamic>> _subs = [];
 
-  int _tab = 0;
-  bool _connected = false;
+  int _tab = 0; // 0: الرئيسية | 1: الكمبيوتر | 2: التلفاز | 3: الملفات والإعدادات
+  List<WaslSession> _peers = [];
+  List<DiscoveredDevice> _discovered = [];
+  List<String> _ips = [];
   Map<String, dynamic> _perms = {};
-  List<String> _localIps = [];
+  bool _requestingCast = false;
+  bool _mirroringToTv = false;
+  int _latency = 0;
+
+  // ملفات
   List<Map<String, dynamic>> _files = [];
   String _fileCat = 'all';
-  String _fileSearch = '';
-  Uint8List? _pcScreenPreview;
-  String _incomingFileName = 'file.bin';
+  String _incomingFile = 'file.bin';
 
-  // متغيرات التاتش باد السلس المقفل التمرير (60Hz Delta Batching)
+  // معاينة شاشة الكمبيوتر أو التلفاز
+  Uint8List? _tvFrame;
+  Uint8List? _pcFrame;
+
+  // تاتش باد الكمبيوتر (مقفل التمرير تماماً 60Hz)
   int _activePointers = 0;
-  double _accumDx = 0;
-  double _accumDy = 0;
-  double _accumScrollY = 0;
-  Timer? _touchFlushTimer;
+  double _dx = 0, _dy = 0, _scrollY = 0;
   bool _draggingLeft = false;
-  Offset? _touchGlowPos;
+  Timer? _touchTimer;
 
-  // المؤقت النشط على الهاتف
+  // مؤقت الهاتف
   Timer? _usageTimer;
-  final List<StreamSubscription<dynamic>> _subs = [];
   int _timerSec = 0;
-  String _timerEndAction = 'lock_screen';
-  String _timerLabel = '';
+  String _timerAction = 'lock_screen';
 
   final TextEditingController _pcTextCtrl = TextEditingController();
-  final TextEditingController _pcNotifyCtrl = TextEditingController();
+  final TextEditingController _tvTextCtrl = TextEditingController();
+  final TextEditingController _tvIpCtrl = TextEditingController();
+  final TextEditingController _tvPinCtrl = TextEditingController();
+  final TextEditingController _speakCtrl = TextEditingController();
+  bool _checkingUpdate = false;
+  UpdateInfo? _updateInfo;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _tvIpCtrl.text = widget.config.savedPeers['tv']?['ip'] ?? '';
+
     _net = WaslNetworkEngine(config: widget.config, deviceRole: 'phone');
-    _net.onCommand = _handlePcCommand;
-    _net.onFrame = _handlePcFrame;
-    _subs.add(_net.connectionState.listen((c) {
-      if (mounted) setState(() => _connected = c);
+    _net.onCommand = _handleCommand;
+    _net.onFrame = _handleFrame;
+
+    _subs.add(_net.connectedPeersStream.listen((p) {
+      if (mounted) setState(() => _peers = p);
+    }));
+    _subs.add(_net.discoveredDevices.listen((d) {
+      if (mounted) setState(() => _discovered = d);
+    }));
+    _subs.add(_net.latencyMs.listen((ms) {
+      if (mounted) setState(() => _latency = ms);
     }));
 
+    // إرسال بث الشاشة المباشر للكمبيوتر أو التلفاز المتصل
     _subs.add(AndroidBridge.liveFrames.listen((bytes) {
-      if (_net.hasConnectedPeer) _net.sendFrame(WaslProtocol.framePhoneLive, bytes);
+      if (_net.hasConnectedPeer) {
+        _net.sendFrame(WaslProtocol.framePhoneLive, bytes);
+      }
     }));
+
+    // التحديث الفوري لحالة إذن البث وأحداث النظام!
     _subs.add(AndroidBridge.nativeEvents.listen((ev) {
       final t = ev['type']?.toString() ?? '';
-      if (t == 'banner_ack') {
-        _net.sendCommand(WaslProtocol.cmdPhoneBannerAck, ev);
+      if (t == 'screen_capture_state') {
+        final active = ev['active'] == true;
+        if (mounted) {
+          setState(() {
+            _perms = Map<String, dynamic>.from(_perms)..['screenCapture'] = active;
+          });
+        }
+        if (active) {
+          _net.broadcastCommand(WaslProtocol.cmdStreamReady, {'role': 'phone'});
+        }
+      } else if (t == 'banner_ack') {
+        _net.broadcastCommand(WaslProtocol.cmdPhoneBannerAck, ev);
       } else if (t == 'motion_alert') {
-        _net.sendCommand(WaslProtocol.cmdPhoneMotionAlert, ev);
+        _net.broadcastCommand(WaslProtocol.cmdPhoneMotionAlert, ev);
       }
     }));
 
-    // تجميع حركة التاتش باد بسرعة 60 إطار/ثانية لنعومة فائقة بدون تقطيع
-    _touchFlushTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
-      if (!_connected) return;
-      if (_accumDx.abs() >= 1.0 || _accumDy.abs() >= 1.0) {
-        final dx = _accumDx.round();
-        final dy = _accumDy.round();
-        _accumDx -= dx;
-        _accumDy -= dy;
-        _net.sendCommand(WaslProtocol.cmdPcMouseMove, {'dx': dx, 'dy': dy});
+    _touchTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
+      if (!_net.isRoleConnected('pc')) return;
+      if (_dx.abs() >= 1.0 || _dy.abs() >= 1.0) {
+        final ix = _dx.round();
+        final iy = _dy.round();
+        _dx -= ix;
+        _dy -= iy;
+        _net.sendToRole('pc', WaslProtocol.cmdPcMouseMove, {'dx': ix, 'dy': iy});
       }
-      if (_accumScrollY.abs() >= 8.0) {
-        final sc = (-_accumScrollY * 4.5).round();
-        _accumScrollY = 0;
-        _net.sendCommand(WaslProtocol.cmdPcMouseScroll, {'delta': sc});
+      if (_scrollY.abs() >= 8.0) {
+        final sc = (-_scrollY * 4.5).round();
+        _scrollY = 0;
+        _net.sendToRole('pc', WaslProtocol.cmdPcMouseScroll, {'delta': sc});
       }
     });
 
     _boot();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refreshPerms();
+  }
+
   Future<void> _boot() async {
     await AndroidBridge.setPersistentBackground(true);
     await _net.startServer();
-    await _net.startDiscovery(advertiseSelf: true);
+    await _net.autoConnectSavedPeer();
     final ips = await _net.getLocalIps();
-    final perms = await AndroidBridge.checkPermissions();
+    await _refreshPerms();
     final files = await AndroidBridge.listPhoneFiles(category: _fileCat);
     if (mounted) {
       setState(() {
-        _localIps = ips;
-        _perms = perms;
+        _ips = ips;
         _files = files;
       });
     }
   }
 
-  Future<void> _handlePcCommand(Map<String, dynamic> msg, WaslSession session) async {
+  Future<void> _refreshPerms() async {
+    final p = await AndroidBridge.checkPermissions();
+    if (mounted) setState(() => _perms = p);
+  }
+
+  Future<void> _requestCastPermission() async {
+    if (_requestingCast) return;
+    setState(() => _requestingCast = true);
+    final ok = await AndroidBridge.requestScreenCapture();
+    await Future.delayed(const Duration(milliseconds: 250));
+    await _refreshPerms();
+    if (!mounted) return;
+    setState(() => _requestingCast = false);
+    final nowActive = ok || _perms['screenCapture'] == true;
+    _toast(nowActive
+        ? 'تم تفعيل البث واللقطة بنجاح ✓'
+        : 'لم يتم تفعيل البث — اضغط "بدء الآن" في نافذة أندرويد');
+    if (nowActive) {
+      _net.broadcastCommand(WaslProtocol.cmdStreamReady, {'role': 'phone'});
+    }
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _handleCommand(Map<String, dynamic> msg, WaslSession session) async {
     final type = msg['type']?.toString() ?? '';
     switch (type) {
       case WaslProtocol.cmdDeepDiagnostics:
       case WaslProtocol.cmdStatus:
-        final diag = await AndroidBridge.getDeepDiagnostics();
-        session.sendJson(WaslProtocol.cmdDeepDiagnosticsResponse, {'data': diag});
+        final d = await AndroidBridge.getDeepDiagnostics();
+        session.sendJson(WaslProtocol.cmdDeepDiagnosticsResponse, {'data': d});
         break;
       case WaslProtocol.cmdPhoneTap:
         await AndroidBridge.performTap((msg['x'] as num).toDouble(), (msg['y'] as num).toDouble());
@@ -140,10 +205,7 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
         break;
       case WaslProtocol.cmdPhoneSmoothPath:
         final pts = (msg['points'] as List<dynamic>? ?? [])
-            .map((e) => {
-                  'x': ((e as Map)['x'] as num).toDouble(),
-                  'y': (e['y'] as num).toDouble(),
-                })
+            .map((e) => {'x': ((e as Map)['x'] as num).toDouble(), 'y': (e['y'] as num).toDouble()})
             .toList();
         await AndroidBridge.performSmoothPath(pts, durationMs: (msg['durationMs'] as num?)?.toInt() ?? 220);
         break;
@@ -151,21 +213,14 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
         await AndroidBridge.wakeScreenOnly(swipeUp: msg['swipeUp'] == true);
         break;
       case WaslProtocol.cmdPhoneUnlockPin:
-        await AndroidBridge.unlockPhoneWithPin(
-          msg['pin']?.toString() ?? '',
-          launchPkg: msg['launchPkg']?.toString(),
-        );
+        await AndroidBridge.unlockPhoneWithPin(msg['pin']?.toString() ?? '');
         break;
       case WaslProtocol.cmdPhoneUnlockPattern:
         final nodes = (msg['pattern'] as List<dynamic>? ?? []).map((e) => (e as num).toInt()).toList();
-        await AndroidBridge.unlockPhoneWithPattern(nodes, launchPkg: msg['launchPkg']?.toString());
+        await AndroidBridge.unlockPhoneWithPattern(nodes);
         break;
       case WaslProtocol.cmdPhoneMotionAlarm:
-        await AndroidBridge.setMotionAlarm(
-          enabled: msg['enabled'] == true,
-          siren: msg['siren'] != false,
-          sensitivity: (msg['sensitivity'] as num?)?.toDouble() ?? 2.6,
-        );
+        await AndroidBridge.setMotionAlarm(enabled: msg['enabled'] == true, siren: true);
         break;
       case WaslProtocol.cmdPhoneBrightness:
         await AndroidBridge.setScreenBrightness((msg['percent'] as num?)?.toInt() ?? 60);
@@ -176,23 +231,38 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
       case WaslProtocol.cmdPhoneInputText:
         await AndroidBridge.inputText(msg['text']?.toString() ?? '');
         break;
+      case WaslProtocol.cmdClipboardBroadcast:
       case WaslProtocol.cmdPhoneClipboard:
         await AndroidBridge.setClipboard(msg['text']?.toString() ?? '');
         break;
       case WaslProtocol.cmdPhonePullClipboard:
-        final txt = await AndroidBridge.getClipboard();
-        session.sendJson(WaslProtocol.cmdPhoneClipboardResponse, {'text': txt});
+        session.sendJson(WaslProtocol.cmdPhoneClipboardResponse, {'text': await AndroidBridge.getClipboard()});
         break;
       case WaslProtocol.cmdPhoneScreenshot:
         final bytes = await AndroidBridge.captureSingleFrame(silent: msg['silent'] != false);
-        if (bytes != null) session.sendFrame(WaslProtocol.framePhoneScreenshot, bytes);
+        if (bytes != null) {
+          session.sendFrame(WaslProtocol.framePhoneScreenshot, bytes);
+        } else {
+          session.sendJson(WaslProtocol.cmdStreamError, {
+            'role': 'phone',
+            'reason': 'إذن البث غير مفعّل — افتح الهاتف واضغط "تفعيل البث واللقطة" من الرئيسية',
+          });
+        }
         break;
       case WaslProtocol.cmdPhoneStreamStart:
-        await AndroidBridge.startLiveStream(
-          fps: (msg['fps'] as num?)?.toInt() ?? 6,
-          quality: (msg['quality'] as num?)?.toInt() ?? 48,
+        final started = await AndroidBridge.startLiveStream(
+          fps: (msg['fps'] as num?)?.toInt() ?? 5,
+          quality: (msg['quality'] as num?)?.toInt() ?? 46,
           maxWidth: (msg['maxWidth'] as num?)?.toInt() ?? 540,
         );
+        if (started) {
+          session.sendJson(WaslProtocol.cmdStreamReady, {'role': 'phone'});
+        } else {
+          session.sendJson(WaslProtocol.cmdStreamError, {
+            'role': 'phone',
+            'reason': 'افتح الهاتف واضغط زر "تفعيل البث واللقطة" أولاً ثم أعد الضغط على بث حي',
+          });
+        }
         break;
       case WaslProtocol.cmdPhoneStreamStop:
         await AndroidBridge.stopLiveStream();
@@ -215,10 +285,7 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
         await AndroidBridge.showFloatingNote(msg['text']?.toString() ?? '');
         break;
       case WaslProtocol.cmdPhoneFakeCall:
-        await AndroidBridge.triggerFakeCall(
-          callerName: msg['caller']?.toString() ?? 'الكمبيوتر',
-          subtitle: msg['subtitle']?.toString() ?? 'مكالمة واردة...',
-        );
+        await AndroidBridge.triggerFakeCall(callerName: msg['caller']?.toString() ?? 'الكمبيوتر');
         break;
       case WaslProtocol.cmdPhoneSpeakTts:
         await AndroidBridge.speakText(msg['text']?.toString() ?? '', loud: msg['loud'] == true);
@@ -226,32 +293,21 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
       case WaslProtocol.cmdPhoneRingAlert:
         await AndroidBridge.triggerSiren(msg['play'] == true);
         break;
-      case WaslProtocol.cmdPhoneTorch:
-        await AndroidBridge.toggleTorch(msg['on'] == true);
-        break;
       case WaslProtocol.cmdPhoneTorchStrobe:
         await AndroidBridge.triggerTorchStrobe(cycles: (msg['cycles'] as num?)?.toInt() ?? 6);
         break;
       case WaslProtocol.cmdPhoneSetChannelVolume:
-        await AndroidBridge.setVolumeChannel(
-          msg['channel']?.toString() ?? 'music',
-          (msg['percent'] as num?)?.toInt() ?? 50,
-        );
+        await AndroidBridge.setVolumeChannel(msg['channel']?.toString() ?? 'music', (msg['percent'] as num?)?.toInt() ?? 50);
+        break;
+      case WaslProtocol.cmdSilenceAll:
+        await AndroidBridge.setRingerMode('silent');
+        await AndroidBridge.stopLocalTrack();
         break;
       case WaslProtocol.cmdPhoneRingerMode:
         await AndroidBridge.setRingerMode(msg['mode']?.toString() ?? 'normal');
         break;
       case WaslProtocol.cmdPhoneVibrate:
         await AndroidBridge.vibratePattern(msg['pattern']?.toString() ?? 'gentle');
-        break;
-      case WaslProtocol.cmdPhoneKeepAwake:
-        await AndroidBridge.setKeepScreenAwake(msg['enable'] == true);
-        break;
-      case WaslProtocol.cmdPhoneLockGuard:
-        await AndroidBridge.setLockGuard(msg['enable'] == true);
-        break;
-      case WaslProtocol.cmdPhoneFocusGuard:
-        await AndroidBridge.setFocusGuard(msg['package']?.toString());
         break;
       case WaslProtocol.cmdPhoneSetAlarm:
         await AndroidBridge.setSystemAlarm(
@@ -261,48 +317,65 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
         );
         break;
       case WaslProtocol.cmdPhoneSetTimer:
-        _startUsageTimer(
-          minutes: (msg['minutes'] as num?)?.toInt() ?? 10,
-          action: msg['action']?.toString() ?? 'lock_screen',
-          label: msg['label']?.toString() ?? 'مؤقت',
-          session: session,
-        );
+        _startTimer((msg['minutes'] as num?)?.toInt() ?? 10, msg['action']?.toString() ?? 'lock_screen', session);
         break;
       case WaslProtocol.cmdPhoneCancelTimer:
         _usageTimer?.cancel();
         _timerSec = 0;
-        session.sendJson(WaslProtocol.cmdPhoneTimerTick, {'remaining': 0, 'label': ''});
+        session.sendJson(WaslProtocol.cmdPhoneTimerTick, {'remaining': 0});
+        break;
+      case WaslProtocol.cmdHomeScene:
+        final sc = msg['scene']?.toString() ?? '';
+        if (sc == 'sleep_all') {
+          await AndroidBridge.setRingerMode('silent');
+          await AndroidBridge.performGlobalAction('lock_screen');
+        } else if (sc == 'cinema') {
+          await AndroidBridge.setRingerMode('vibrate');
+          await AndroidBridge.setScreenBrightness(25);
+        }
         break;
       case WaslProtocol.cmdPhoneRunMacro:
-        await _runPhoneMacro(msg['macro']?.toString() ?? '', session);
+        final m = msg['macro']?.toString() ?? '';
+        if (m == 'sleep') {
+          await AndroidBridge.setScreenBrightness(15);
+          await AndroidBridge.setRingerMode('silent');
+          await AndroidBridge.stopLocalTrack();
+          await AndroidBridge.performGlobalAction('lock_screen');
+        } else if (m == 'find_phone') {
+          await AndroidBridge.triggerSiren(true);
+          await AndroidBridge.triggerTorchStrobe(cycles: 8);
+          await AndroidBridge.vibratePattern('sos');
+        } else if (m == 'study') {
+          await AndroidBridge.setRingerMode('vibrate');
+          _startTimer(45, 'home_notify', session);
+        } else if (m == 'need_phone') {
+          await AndroidBridge.showFullScreenBanner(title: 'أحتاج الهاتف', body: 'يرجى تسليم الهاتف للكمبيوتر قريباً', withSound: true);
+          _startTimer(3, 'home_notify', session);
+        }
         break;
       case WaslProtocol.cmdPhoneListApps:
-        final apps = await AndroidBridge.listInstalledApps();
-        session.sendJson(WaslProtocol.cmdPhoneAppsResponse, {'apps': apps});
+        session.sendJson(WaslProtocol.cmdPhoneAppsResponse, {'apps': await AndroidBridge.listInstalledApps()});
         break;
       case WaslProtocol.cmdPhoneLaunchApp:
         await AndroidBridge.launchApp(msg['package']?.toString() ?? '');
         break;
-      case WaslProtocol.cmdPhoneOpenUrl:
-        await AndroidBridge.openUrl(msg['url']?.toString() ?? '');
-        break;
       case WaslProtocol.cmdPhoneListAudio:
-        final tracks = await AndroidBridge.listAudioTracks();
-        session.sendJson(WaslProtocol.cmdPhoneAudioResponse, {'tracks': tracks});
+        session.sendJson(WaslProtocol.cmdPhoneAudioResponse, {'tracks': await AndroidBridge.listAudioTracks()});
         break;
       case WaslProtocol.cmdPhoneAudioControl:
-        final act = msg['action']?.toString() ?? 'play';
-        if (act == 'play') {
+        final a = msg['action']?.toString() ?? 'play';
+        if (a == 'play') {
           await AndroidBridge.playLocalTrack(msg['path']?.toString() ?? '', msg['title']?.toString() ?? '');
-        } else if (act == 'pause') {
+        } else if (a == 'pause') {
           await AndroidBridge.pauseLocalTrack();
         } else {
           await AndroidBridge.stopLocalTrack();
         }
         break;
       case WaslProtocol.cmdPhoneListFiles:
-        final list = await AndroidBridge.listPhoneFiles(category: msg['category']?.toString() ?? 'all');
-        session.sendJson(WaslProtocol.cmdPhoneFilesResponse, {'files': list});
+        session.sendJson(WaslProtocol.cmdPhoneFilesResponse, {
+          'files': await AndroidBridge.listPhoneFiles(category: msg['category']?.toString() ?? 'all'),
+        });
         break;
       case WaslProtocol.cmdPhonePullFile:
         final b64 = await AndroidBridge.readFileBase64(msg['path']?.toString() ?? '');
@@ -312,93 +385,56 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
         }
         break;
       case WaslProtocol.cmdFileMeta:
-        _incomingFileName = msg['name']?.toString() ?? 'file.bin';
+        _incomingFile = msg['name']?.toString() ?? 'file.bin';
         break;
     }
   }
 
-  void _startUsageTimer({
-    required int minutes,
-    required String action,
-    required String label,
-    required WaslSession session,
-  }) {
+  void _startTimer(int minutes, String action, WaslSession session) {
     _usageTimer?.cancel();
     _timerSec = minutes * 60;
-    _timerEndAction = action;
-    _timerLabel = label;
+    _timerAction = action;
     _usageTimer = Timer.periodic(const Duration(seconds: 1), (t) async {
       _timerSec--;
       if (_timerSec <= 0) {
         t.cancel();
-        session.sendJson(WaslProtocol.cmdPhoneTimerTick, {'remaining': 0, 'label': ''});
-        if (_timerEndAction == 'lock_screen') {
+        session.sendJson(WaslProtocol.cmdPhoneTimerTick, {'remaining': 0});
+        if (_timerAction == 'lock_screen') {
           await AndroidBridge.performGlobalAction('lock_screen');
-        } else if (_timerEndAction == 'home_notify') {
+        } else {
           await AndroidBridge.performGlobalAction('home');
-          await AndroidBridge.showFullScreenBanner(title: 'انتهى الوقت', body: 'انتهت مدة المؤقت المحددة من الكمبيوتر', withSound: true);
-        } else if (_timerEndAction == 'speak') {
-          await AndroidBridge.speakText('انتهى الوقت المحدد على الهاتف', loud: true);
-        } else if (_timerEndAction == 'ring') {
-          await AndroidBridge.triggerSiren(true);
+          await AndroidBridge.showFullScreenBanner(title: 'انتهى الوقت', body: 'انتهت مدة المؤقت', withSound: true);
         }
-      } else if (_timerSec % 5 == 0 || _timerSec <= 10) {
-        session.sendJson(WaslProtocol.cmdPhoneTimerTick, {'remaining': _timerSec, 'label': _timerLabel});
+      } else if (_timerSec % 5 == 0) {
+        session.sendJson(WaslProtocol.cmdPhoneTimerTick, {'remaining': _timerSec});
       }
     });
   }
 
-  Future<void> _runPhoneMacro(String macro, WaslSession session) async {
-    switch (macro) {
-      case 'sleep':
-        await AndroidBridge.setScreenBrightness(15);
-        await AndroidBridge.setRingerMode('silent');
-        await AndroidBridge.stopLocalTrack();
-        await AndroidBridge.performGlobalAction('lock_screen');
-        break;
-      case 'study':
-        await AndroidBridge.setRingerMode('vibrate');
-        await AndroidBridge.showNotification(title: 'وضع الدراسة', body: 'تم تفعيل مؤقت التركيز لمدة 45 دقيقة', urgent: false);
-        _startUsageTimer(minutes: 45, action: 'home_notify', label: 'دراسة', session: session);
-        break;
-      case 'need_phone':
-        await AndroidBridge.showFullScreenBanner(
-          title: 'أحتاج الهاتف لدقيقة',
-          body: 'يرجى تسليم الهاتف للكمبيوتر خلال 3 دقائق، شكراً لتفهمك',
-          withSound: true,
-        );
-        _startUsageTimer(minutes: 3, action: 'home_notify', label: 'استعادة', session: session);
-        break;
-      case 'find_phone':
-        await AndroidBridge.triggerSiren(true);
-        await AndroidBridge.triggerTorchStrobe(cycles: 10);
-        await AndroidBridge.vibratePattern('sos');
-        break;
-    }
-  }
-
-  Future<void> _handlePcFrame(int kind, Uint8List bytes, WaslSession session) async {
+  Future<void> _handleFrame(int kind, Uint8List bytes, WaslSession session) async {
     if (kind == WaslProtocol.framePcScreenshot) {
-      if (mounted) setState(() => _pcScreenPreview = bytes);
+      if (mounted) setState(() => _pcFrame = bytes);
+    } else if (kind == WaslProtocol.frameTvScreenshot || kind == WaslProtocol.frameTvLive) {
+      if (mounted) setState(() => _tvFrame = bytes);
     } else if (kind == WaslProtocol.frameFileToPhone) {
-      await AndroidBridge.saveReceivedFile(_incomingFileName, base64Encode(bytes));
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('تم استلام الملف في التنزيلات: $_incomingFileName')),
-        );
-      }
+      await AndroidBridge.saveReceivedFile(_incomingFile, base64Encode(bytes));
+      _toast('تم حفظ الملف: $_incomingFile');
     }
   }
 
   @override
   void dispose() {
-    _touchFlushTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _touchTimer?.cancel();
     _usageTimer?.cancel();
     for (final s in _subs) {
       s.cancel();
     }
     _pcTextCtrl.dispose();
-    _pcNotifyCtrl.dispose();
+    _tvTextCtrl.dispose();
+    _tvIpCtrl.dispose();
+    _tvPinCtrl.dispose();
+    _speakCtrl.dispose();
     _net.dispose();
     super.dispose();
   }
@@ -407,218 +443,379 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
   Widget build(BuildContext context) {
     final pal = WaslTheme.paletteOf(widget.config.accentKey);
     return Scaffold(
-      body: InfinityAuroraBackdrop(
-        palette: pal,
-        liteMode: widget.config.liteMode,
-        child: SafeArea(
-          child: Column(
-            children: [
-              _buildHeader(pal),
-              Expanded(
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 220),
-                  child: KeyedSubtree(
-                    key: ValueKey(_tab),
-                    child: _buildTab(pal),
+      body: SafeArea(
+        child: Column(
+          children: [
+            // شريط علوي بسيط وواضح
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+              child: Row(
+                children: [
+                  const AppLogoBadge(size: 36),
+                  const SizedBox(width: 10),
+                  const Expanded(
+                    child: Text('وصل لينك', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
                   ),
+                  StatusDot(active: _peers.isNotEmpty, label: _peers.isNotEmpty ? 'متصل (${_peers.length})${_latency > 0 ? ' • ${_latency}ms' : ''}' : 'غير متصل'),
+                ],
+              ),
+            ),
+            Expanded(
+              child: switch (_tab) {
+                0 => _buildHomeTab(pal),
+                1 => _buildPcTab(pal),
+                2 => _buildTvTab(pal),
+                _ => _buildSettingsTab(pal),
+              },
+            ),
+          ],
+        ),
+      ),
+      bottomNavigationBar: NavigationBar(
+        height: 64,
+        backgroundColor: WaslTheme.card,
+        indicatorColor: pal.primary.withOpacity(0.22),
+        selectedIndex: _tab,
+        onDestinationSelected: (i) => setState(() => _tab = i),
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.home_rounded), label: 'الرئيسية'),
+          NavigationDestination(icon: Icon(Icons.computer_rounded), label: 'الكمبيوتر'),
+          NavigationDestination(icon: Icon(Icons.tv_rounded), label: 'التلفاز'),
+          NavigationDestination(icon: Icon(Icons.settings_rounded), label: 'الإعدادات'),
+        ],
+      ),
+    );
+  }
+
+  // ======================= TAB 0: الرئيسية (نظيفة جداً ومرتبة) =======================
+  Widget _buildHomeTab(WaslPalette pal) {
+    final pcOn = _net.isRoleConnected('pc');
+    final tvOn = _net.isRoleConnected('tv');
+    final castOk = _perms['screenCapture'] == true;
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 16),
+      children: [
+        // بطاقة رمز الربط والعنوان
+        CleanCard(
+          glass: widget.config.glassEffects,
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('بيانات ربط هذا الهاتف', style: TextStyle(color: WaslTheme.muted, fontSize: 12)),
+                    const SizedBox(height: 4),
+                    Text('PIN: ${widget.config.fixedPin}',
+                        style: TextStyle(color: pal.primary, fontSize: 22, fontWeight: FontWeight.bold)),
+                    Text('IP: ${_ips.isNotEmpty ? _ips.first : "..."}',
+                        style: const TextStyle(color: WaslTheme.muted, fontSize: 12.5)),
+                  ],
                 ),
+              ),
+              IconButton.filledTonal(
+                icon: const Icon(Icons.copy_rounded),
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: widget.config.fixedPin));
+                  _toast('تم نسخ رمز PIN');
+                },
               ),
             ],
           ),
         ),
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        backgroundColor: WaslTheme.bgElevated.withOpacity(0.95),
-        indicatorColor: pal.primary.withOpacity(0.22),
-        onDestinationSelected: (i) {
-          HapticFeedback.selectionClick();
-          setState(() => _tab = i);
-        },
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.touch_app_rounded), label: 'التحكم السلس'),
-          NavigationDestination(icon: Icon(Icons.auto_awesome_rounded), label: 'التلقائي'),
-          NavigationDestination(icon: Icon(Icons.folder_rounded), label: 'الملفات'),
-          NavigationDestination(icon: Icon(Icons.tune_rounded), label: 'الحالة والتصميم'),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildHeader(WaslPalette pal) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
-      child: Row(
-        children: [
-          WaslAppBadge(size: 38, glowColor: pal.primary),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('وصل لينك إنفينيتي', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15.5)),
-                Text(
-                  _connected ? 'متصل دائم بالكمبيوتر ✓' : 'بانتظار الكمبيوتر (${_localIps.isNotEmpty ? _localIps.first : "..."})',
-                  style: TextStyle(color: _connected ? WaslTheme.success : WaslTheme.textMuted, fontSize: 11.5),
+        const SizedBox(height: 12),
+        // حالة الأجهزة الـ 3
+        Row(
+          children: [
+            Expanded(
+              child: CleanCard(
+                glass: widget.config.glassEffects,
+                borderColor: pcOn ? WaslTheme.ok.withOpacity(0.5) : null,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.computer_rounded, color: pcOn ? WaslTheme.ok : WaslTheme.muted, size: 26),
+                    const SizedBox(height: 8),
+                    const Text('الكمبيوتر', style: TextStyle(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 2),
+                    Text(pcOn ? 'متصل الآن ✓' : 'غير متصل', style: TextStyle(color: pcOn ? WaslTheme.ok : WaslTheme.muted, fontSize: 12)),
+                  ],
                 ),
-              ],
+              ),
             ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: pal.primary.withOpacity(0.14),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: pal.primary.withOpacity(0.35)),
+            const SizedBox(width: 10),
+            Expanded(
+              child: CleanCard(
+                glass: widget.config.glassEffects,
+                borderColor: tvOn ? WaslTheme.ok.withOpacity(0.5) : null,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.tv_rounded, color: tvOn ? WaslTheme.ok : WaslTheme.muted, size: 26),
+                    const SizedBox(height: 8),
+                    const Text('التلفاز', style: TextStyle(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 2),
+                    Text(tvOn ? 'متصل الآن ✓' : 'غير متصل', style: TextStyle(color: tvOn ? WaslTheme.ok : WaslTheme.muted, fontSize: 12)),
+                  ],
+                ),
+              ),
             ),
-            child: Text('PIN: ${widget.config.fixedPin}', style: TextStyle(color: pal.primary, fontWeight: FontWeight.bold, fontSize: 12)),
+          ],
+        ),
+        const SizedBox(height: 12),
+        // زر مباشر وواضح لتفعيل البث واللقطة (يتغيّر فورياً!)
+        CleanCard(
+          glass: widget.config.glassEffects,
+          borderColor: castOk ? WaslTheme.ok.withOpacity(0.5) : pal.primary.withOpacity(0.5),
+          child: Row(
+            children: [
+              Icon(castOk ? Icons.check_circle_rounded : Icons.cast_rounded,
+                  color: castOk ? WaslTheme.ok : pal.primary, size: 28),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(castOk ? 'البث واللقطة مُفعّلان ✓' : 'إذن بث ولقطة الشاشة',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                    Text(castOk ? 'جاهز للبث على الكمبيوتر والتلفاز' : 'مطلوب مرة واحدة لتظهر الشاشة على الكمبيوتر',
+                        style: const TextStyle(color: WaslTheme.muted, fontSize: 12)),
+                  ],
+                ),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: castOk ? WaslTheme.ok : pal.primary,
+                ),
+                onPressed: _requestingCast ? null : _requestCastPermission,
+                child: Text(_requestingCast ? '...' : (castOk ? 'مُفعّل' : 'تفعيل')),
+              ),
+            ],
           ),
+        ),
+        const SizedBox(height: 12),
+        // بث الهاتف على التلفاز + الأوضاع الذكية بضغطة واحدة
+        CleanCard(
+          glass: widget.config.glassEffects,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              CleanSectionTitle(icon: Icons.auto_awesome_rounded, title: 'أوضاع ذكية وبث سريع', color: pal.primary),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ActionTileBtn(
+                    icon: _mirroringToTv ? Icons.stop_screen_share_rounded : Icons.screen_share_rounded,
+                    label: _mirroringToTv ? 'إيقاف البث على التلفاز' : 'بث شاشتي على التلفاز',
+                    color: _mirroringToTv ? WaslTheme.danger : pal.primary,
+                    active: _mirroringToTv,
+                    onTap: () async {
+                      if (_mirroringToTv) {
+                        setState(() => _mirroringToTv = false);
+                        await AndroidBridge.stopLiveStream();
+                        _net.sendToRole('tv', WaslProtocol.cmdTvMirrorClose);
+                        return;
+                      }
+                      if (!_net.isRoleConnected('tv')) {
+                        _toast('اربط التلفاز أولاً من تبويب التلفاز');
+                        return;
+                      }
+                      if (_perms['screenCapture'] != true) {
+                        await _requestCastPermission();
+                      }
+                      final ok = await AndroidBridge.startLiveStream(fps: 5, quality: 45, maxWidth: 540);
+                      if (ok) {
+                        setState(() => _mirroringToTv = true);
+                        _toast('جاري عرض شاشة هاتفك على التلفاز ✓');
+                      } else {
+                        _toast('فعّل إذن بث الشاشة أولاً');
+                      }
+                    },
+                  ),
+                  ActionTileBtn(
+                    icon: Icons.movie_filter_rounded,
+                    label: 'وضع الفيلم',
+                    color: pal.secondary,
+                    onTap: () async {
+                      await AndroidBridge.setRingerMode('vibrate');
+                      await AndroidBridge.setScreenBrightness(25);
+                      _net.sendToRole('tv', WaslProtocol.cmdHomeScene, {'scene': 'cinema'});
+                      _toast('تم تفعيل وضع الفيلم ✓');
+                    },
+                  ),
+                  ActionTileBtn(
+                    icon: Icons.bedtime_rounded,
+                    label: 'نوم جميع الأجهزة',
+                    color: WaslTheme.warn,
+                    onTap: () async {
+                      _net.sendToRole('pc', WaslProtocol.cmdPcPower, {'action': 'lock'});
+                      _net.sendToRole('tv', WaslProtocol.cmdHomeScene, {'scene': 'sleep_all'});
+                      await AndroidBridge.performGlobalAction('lock_screen');
+                    },
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        CleanCard(
+          glass: widget.config.glassEffects,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              CleanSectionTitle(icon: Icons.record_voice_over_rounded, title: 'أكتب واجعل الجهاز يتكلم!', color: pal.secondary),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _speakCtrl,
+                decoration: const InputDecoration(hintText: 'اكتب جملة ينطقها الكمبيوتر أو التلفاز...'),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: ActionTileBtn(
+                      icon: Icons.computer_rounded,
+                      label: 'انطق في الكمبيوتر',
+                      color: pal.primary,
+                      onTap: () {
+                        if (_speakCtrl.text.isNotEmpty) {
+                          _net.sendToRole('pc', WaslProtocol.cmdPcSpeakTts, {'text': _speakCtrl.text});
+                          _toast('تم إرسال الكلام للكمبيوتر ✓');
+                        }
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: ActionTileBtn(
+                      icon: Icons.tv_rounded,
+                      label: 'انطق في التلفاز',
+                      color: pal.secondary,
+                      onTap: () {
+                        if (_speakCtrl.text.isNotEmpty) {
+                          _net.sendToRole('tv', WaslProtocol.cmdPhoneSpeakTts, {'text': _speakCtrl.text, 'loud': true});
+                          _toast('تم إرسال الكلام للتلفاز ✓');
+                        }
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        if (_discovered.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          CleanSectionTitle(icon: Icons.wifi_find_rounded, title: 'أجهزة قريبة على نفس الشبكة', color: pal.primary),
+          const SizedBox(height: 8),
+          ..._discovered.map((d) => Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: CleanCard(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  child: Row(
+                    children: [
+                      Icon(d.role == 'tv' ? Icons.tv_rounded : Icons.computer_rounded, color: pal.primary),
+                      const SizedBox(width: 10),
+                      Expanded(child: Text('${d.name} (${d.ip})', style: const TextStyle(fontSize: 13))),
+                      TextButton(
+                        onPressed: () {
+                          if (d.role == 'tv') {
+                            _tvIpCtrl.text = d.ip;
+                            setState(() => _tab = 2);
+                          }
+                        },
+                        child: const Text('اختيار'),
+                      ),
+                    ],
+                  ),
+                ),
+              )),
         ],
-      ),
+      ],
     );
   }
 
-  Widget _buildTab(WaslPalette pal) {
-    switch (_tab) {
-      case 0:
-        return _buildScrollLockedTouchpadTab(pal);
-      case 1:
-        return _buildPcAutoPilotTab(pal);
-      case 2:
-        return _buildOrganizedFilesTab(pal);
-      default:
-        return _buildHealthAndDesignTab(pal);
-    }
-  }
-
-  // =========================================================================
-  // TAB 0: التاتش باد السلس المقفل التمرير (ZERO Page Scroll Conflict!)
-  // =========================================================================
-  Widget _buildScrollLockedTouchpadTab(WaslPalette pal) {
+  // ======================= TAB 1: التحكم بالكمبيوتر =======================
+  Widget _buildPcTab(WaslPalette pal) {
+    final pcOn = _net.isRoleConnected('pc');
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 6, 14, 10),
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
       child: Column(
         children: [
-          // لوحة اللمس الرئيسية (ثابتة لا ترتفع الصفحة أبداً!)
+          if (!pcOn)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: StatusDot(active: false, label: 'اربط الهاتف من برنامج الكمبيوتر أولاً'),
+            ),
+          // لوحة اللمس (مقفلة التمرير تماماً)
           Expanded(
             child: Listener(
               behavior: HitTestBehavior.opaque,
-              onPointerDown: (e) {
-                _activePointers++;
-                setState(() => _touchGlowPos = e.localPosition);
-              },
+              onPointerDown: (_) => _activePointers++,
               onPointerMove: (e) {
-                setState(() => _touchGlowPos = e.localPosition);
-                final sens = widget.config.touchSensitivity;
+                final s = widget.config.touchSensitivity;
                 if (_activePointers >= 2) {
-                  // تمرير بإصبعين سلس للكمبيوتر
-                  _accumScrollY += e.delta.dy;
+                  _scrollY += e.delta.dy;
                 } else {
-                  _accumDx += e.delta.dx * sens;
-                  _accumDy += e.delta.dy * sens;
+                  _dx += e.delta.dx * s;
+                  _dy += e.delta.dy * s;
                 }
               },
               onPointerUp: (_) {
                 _activePointers = (_activePointers - 1).clamp(0, 10);
-                if (_activePointers == 0) {
-                  if (_draggingLeft) {
-                    _draggingLeft = false;
-                    _net.sendCommand(WaslProtocol.cmdPcMouseButton, {'button': 'left', 'down': false});
-                  }
-                  setState(() => _touchGlowPos = null);
+                if (_activePointers == 0 && _draggingLeft) {
+                  _draggingLeft = false;
+                  _net.sendToRole('pc', WaslProtocol.cmdPcMouseButton, {'button': 'left', 'down': false});
                 }
               },
-              onPointerCancel: (_) {
-                _activePointers = 0;
-                setState(() => _touchGlowPos = null);
-              },
+              onPointerCancel: (_) => _activePointers = 0,
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
-                onTap: () {
-                  HapticFeedback.lightImpact();
-                  _net.sendCommand(WaslProtocol.cmdPcMouseClick, {'button': 'left'});
-                },
-                onDoubleTap: () {
-                  HapticFeedback.mediumImpact();
-                  _net.sendCommand(WaslProtocol.cmdPcMouseClick, {'button': 'double'});
-                },
+                onTap: () => _net.sendToRole('pc', WaslProtocol.cmdPcMouseClick, {'button': 'left'}),
+                onDoubleTap: () => _net.sendToRole('pc', WaslProtocol.cmdPcMouseClick, {'button': 'double'}),
                 onLongPressStart: (_) {
-                  HapticFeedback.heavyImpact();
                   _draggingLeft = true;
-                  _net.sendCommand(WaslProtocol.cmdPcMouseButton, {'button': 'left', 'down': true});
+                  _net.sendToRole('pc', WaslProtocol.cmdPcMouseButton, {'button': 'left', 'down': true});
                 },
                 child: Container(
                   width: double.infinity,
                   decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(24),
-                    gradient: LinearGradient(
-                      begin: Alignment.topRight,
-                      end: Alignment.bottomLeft,
-                      colors: [
-                        pal.primary.withOpacity(0.11),
-                        WaslTheme.bgElevated.withOpacity(0.85),
-                      ],
-                    ),
-                    border: Border.all(color: pal.primary.withOpacity(0.35), width: 1.4),
+                    color: WaslTheme.card,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: pal.primary.withOpacity(0.45)),
                   ),
-                  child: Stack(
-                    children: [
-                      Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
+                  child: _pcFrame != null
+                      ? ClipRRect(
+                          borderRadius: BorderRadius.circular(18),
+                          child: Image.memory(_pcFrame!, fit: BoxFit.contain, gaplessPlayback: true),
+                        )
+                      : Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            Icon(Icons.mouse_rounded, size: 38, color: pal.primary.withOpacity(0.5)),
+                            Icon(Icons.mouse_rounded, size: 36, color: pal.primary.withOpacity(0.7)),
                             const SizedBox(height: 8),
-                            const Text('لوحة لمس فائقة النعومة للكمبيوتر', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                            const Text('لوحة لمس الكمبيوتر', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
                             const SizedBox(height: 4),
-                            const Text('إصبع واحد: تحريك ونقر • إصبعان: تمرير سلس • ضغط مطوّل: سحب',
-                                style: TextStyle(color: WaslTheme.textMuted, fontSize: 11.5)),
+                            const Text('إصبع: تحريك • إصبعان: تمرير • ضغط مطوّل: سحب',
+                                style: TextStyle(color: WaslTheme.muted, fontSize: 11.5)),
                           ],
                         ),
-                      ),
-                      if (_touchGlowPos != null)
-                        Positioned(
-                          left: _touchGlowPos!.dx - 24,
-                          top: _touchGlowPos!.dy - 24,
-                          child: Container(
-                            width: 48,
-                            height: 48,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: pal.primary.withOpacity(0.24),
-                              border: Border.all(color: pal.primary, width: 1.5),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
                 ),
               ),
             ),
           ),
           const SizedBox(height: 10),
-          // أزرار الفأرة والاختصارات الفورية المرتبة
           Row(
             children: [
-              Expanded(
-                child: InfinityTapButton(
-                  icon: Icons.ads_click_rounded,
-                  label: 'نقرة يسار',
-                  color: pal.primary,
-                  compact: true,
-                  onTap: () => _net.sendCommand(WaslProtocol.cmdPcMouseClick, {'button': 'left'}),
-                ),
-              ),
+              Expanded(child: ActionTileBtn(icon: Icons.ads_click_rounded, label: 'يسار', color: pal.primary, onTap: () => _net.sendToRole('pc', WaslProtocol.cmdPcMouseClick, {'button': 'left'}))),
               const SizedBox(width: 8),
-              Expanded(
-                child: InfinityTapButton(
-                  icon: Icons.touch_app_rounded,
-                  label: 'نقرة يمين',
-                  color: pal.secondary,
-                  compact: true,
-                  onTap: () => _net.sendCommand(WaslProtocol.cmdPcMouseClick, {'button': 'right'}),
-                ),
-              ),
+              Expanded(child: ActionTileBtn(icon: Icons.touch_app_rounded, label: 'يمين', color: pal.secondary, onTap: () => _net.sendToRole('pc', WaslProtocol.cmdPcMouseClick, {'button': 'right'}))),
+              const SizedBox(width: 8),
+              Expanded(child: ActionTileBtn(icon: Icons.screenshot_monitor_rounded, label: 'لقطة', color: WaslTheme.ok, onTap: () => _net.sendToRole('pc', WaslProtocol.cmdPcScreenshot))),
             ],
           ),
           const SizedBox(height: 8),
@@ -627,10 +824,10 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
               Expanded(
                 child: TextField(
                   controller: _pcTextCtrl,
-                  decoration: const InputDecoration(hintText: 'اكتب للكمبيوتر مباشرة...'),
+                  decoration: const InputDecoration(hintText: 'اكتب نصاً للكمبيوتر...'),
                   onSubmitted: (v) {
                     if (v.isNotEmpty) {
-                      _net.sendCommand(WaslProtocol.cmdPcText, {'text': v});
+                      _net.sendToRole('pc', WaslProtocol.cmdPcText, {'text': v});
                       _pcTextCtrl.clear();
                     }
                   },
@@ -641,14 +838,10 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
                 icon: const Icon(Icons.send_rounded),
                 onPressed: () {
                   if (_pcTextCtrl.text.isNotEmpty) {
-                    _net.sendCommand(WaslProtocol.cmdPcText, {'text': _pcTextCtrl.text});
+                    _net.sendToRole('pc', WaslProtocol.cmdPcText, {'text': _pcTextCtrl.text});
                     _pcTextCtrl.clear();
                   }
                 },
-              ),
-              IconButton(
-                icon: const Icon(Icons.keyboard_return_rounded),
-                onPressed: () => _net.sendCommand(WaslProtocol.cmdPcKeyPress, {'key': 'enter'}),
               ),
             ],
           ),
@@ -656,11 +849,11 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceEvenly,
             children: [
-              IconButton(icon: const Icon(Icons.volume_down_rounded), onPressed: () => _net.sendCommand(WaslProtocol.cmdPcMedia, {'action': 'vol_down'})),
-              IconButton(icon: const Icon(Icons.volume_off_rounded), onPressed: () => _net.sendCommand(WaslProtocol.cmdPcMedia, {'action': 'vol_mute'})),
-              IconButton(icon: const Icon(Icons.play_arrow_rounded), onPressed: () => _net.sendCommand(WaslProtocol.cmdPcMedia, {'action': 'play_pause'})),
-              IconButton(icon: const Icon(Icons.volume_up_rounded), onPressed: () => _net.sendCommand(WaslProtocol.cmdPcMedia, {'action': 'vol_up'})),
-              IconButton(icon: const Icon(Icons.tab_rounded), onPressed: () => _net.sendCommand(WaslProtocol.cmdPcKeyPress, {'key': 'alt_tab'})),
+              IconButton(icon: const Icon(Icons.volume_down_rounded), onPressed: () => _net.sendToRole('pc', WaslProtocol.cmdPcMedia, {'action': 'vol_down'})),
+              IconButton(icon: const Icon(Icons.volume_off_rounded), onPressed: () => _net.sendToRole('pc', WaslProtocol.cmdPcMedia, {'action': 'vol_mute'})),
+              IconButton(icon: const Icon(Icons.play_arrow_rounded), onPressed: () => _net.sendToRole('pc', WaslProtocol.cmdPcMedia, {'action': 'play_pause'})),
+              IconButton(icon: const Icon(Icons.volume_up_rounded), onPressed: () => _net.sendToRole('pc', WaslProtocol.cmdPcMedia, {'action': 'vol_up'})),
+              IconButton(icon: const Icon(Icons.lock_rounded), onPressed: () => _net.sendToRole('pc', WaslProtocol.cmdPcPower, {'action': 'lock'})),
             ],
           ),
         ],
@@ -668,198 +861,188 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
     );
   }
 
-  // =========================================================================
-  // TAB 1: الأوامر التلقائية واختصارات الكمبيوتر
-  // =========================================================================
-  Widget _buildPcAutoPilotTab(WaslPalette pal) {
+  // ======================= TAB 2: ريموت التلفاز الكامل =======================
+  Widget _buildTvTab(WaslPalette pal) {
+    final tvOn = _net.isRoleConnected('tv');
     return ListView(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
       children: [
-        GlassCard(
-          glassIntensity: widget.config.glassIntensity,
-          liteMode: widget.config.liteMode,
+        if (!tvOn)
+          CleanCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                CleanSectionTitle(icon: Icons.tv_rounded, title: 'ربط التلفاز (مرة واحدة فقط)', color: pal.primary),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(child: TextField(controller: _tvIpCtrl, decoration: const InputDecoration(labelText: 'IP التلفاز'))),
+                    const SizedBox(width: 8),
+                    SizedBox(width: 105, child: TextField(controller: _tvPinCtrl, decoration: const InputDecoration(labelText: 'PIN'))),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: () async {
+                        final ok = await _net.connectToPeer(ip: _tvIpCtrl.text.trim(), pin: _tvPinCtrl.text.trim(), roleHint: 'tv');
+                        _toast(ok ? 'تم ربط التلفاز بنجاح ✓' : 'تعذر الربط — تأكد من IP و PIN');
+                      },
+                      child: const Text('ربط'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          )
+        else
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: StatusDot(active: true, label: 'التلفاز متصل وجاهز للتحكم'),
+          ),
+        const SizedBox(height: 10),
+        CleanCard(
+          padding: const EdgeInsets.all(16),
+          child: TvRemotePad(
+            accent: pal.primary,
+            onKey: (k) => _net.sendToRole('tv', WaslProtocol.cmdTvRemoteKey, {'key': k}),
+          ),
+        ),
+        const SizedBox(height: 12),
+        CleanCard(
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              SectionHeader(icon: Icons.auto_awesome_rounded, title: 'أزرار التحكم التلقائي بالكمبيوتر', color: pal.primary),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
+              Row(
                 children: [
-                  InfinityTapButton(icon: Icons.visibility_off_rounded, label: 'وضع الخصوصية', subtitle: 'إخفاء النوافذ + كتم', color: pal.primary, onTap: () => _net.sendCommand(WaslProtocol.cmdPcMacro, {'macro': 'privacy_mode'})),
-                  InfinityTapButton(icon: Icons.coffee_rounded, label: 'وضع الاستراحة', subtitle: 'إيقاف + قفل الكمبيوتر', color: WaslTheme.warning, onTap: () => _net.sendCommand(WaslProtocol.cmdPcMacro, {'macro': 'break_mode'})),
-                  InfinityTapButton(icon: Icons.fullscreen_rounded, label: 'وضع السينما', color: pal.secondary, compact: true, onTap: () => _net.sendCommand(WaslProtocol.cmdPcMacro, {'macro': 'cinema_mode'})),
-                  InfinityTapButton(icon: Icons.screenshot_monitor_rounded, label: 'لقطة شاشة الكمبيوتر', color: WaslTheme.success, compact: true, onTap: () => _net.sendCommand(WaslProtocol.cmdPcScreenshot)),
-                  InfinityTapButton(icon: Icons.undo_rounded, label: 'تراجع Ctrl+Z', color: pal.primary, compact: true, onTap: () => _net.sendCommand(WaslProtocol.cmdPcKeyPress, {'key': 'undo'})),
-                  InfinityTapButton(icon: Icons.close_rounded, label: 'إغلاق نافذة', color: WaslTheme.danger, compact: true, onTap: () => _net.sendCommand(WaslProtocol.cmdPcKeyPress, {'key': 'alt_f4'})),
-                  InfinityTapButton(icon: Icons.power_settings_new_rounded, label: 'إطفاء بعد 30 د', color: WaslTheme.danger, compact: true, onTap: () => _net.sendCommand(WaslProtocol.cmdPcPowerTimer, {'minutes': 30})),
-                  InfinityTapButton(icon: Icons.cancel_rounded, label: 'إلغاء الإطفاء', color: WaslTheme.success, compact: true, onTap: () => _net.sendCommand(WaslProtocol.cmdPcPowerTimer, {'minutes': 0})),
+                  Expanded(
+                    child: TextField(
+                      controller: _tvTextCtrl,
+                      decoration: const InputDecoration(hintText: 'اكتب للبحث أو إرسال رسالة للتلفاز...'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton.filled(
+                    tooltip: 'إرسال كنص',
+                    icon: const Icon(Icons.keyboard_rounded),
+                    onPressed: () {
+                      if (_tvTextCtrl.text.isNotEmpty) {
+                        _net.sendToRole('tv', WaslProtocol.cmdPhoneInputText, {'text': _tvTextCtrl.text});
+                        _tvTextCtrl.clear();
+                      }
+                    },
+                  ),
+                  const SizedBox(width: 4),
+                  IconButton.filledTonal(
+                    tooltip: 'عرض كإشعار على التلفاز',
+                    icon: const Icon(Icons.campaign_rounded),
+                    onPressed: () {
+                      if (_tvTextCtrl.text.isNotEmpty) {
+                        _net.sendToRole('tv', WaslProtocol.cmdTvNotify, {'title': 'رسالة من الهاتف', 'body': _tvTextCtrl.text});
+                        _tvTextCtrl.clear();
+                      }
+                    },
+                  ),
+                  const SizedBox(width: 4),
+                  IconButton.filledTonal(
+                    tooltip: 'فتح الرابط على التلفاز',
+                    icon: const Icon(Icons.open_in_new_rounded),
+                    onPressed: () {
+                      final u = _tvTextCtrl.text.trim();
+                      if (u.startsWith('http')) {
+                        _net.sendToRole('tv', WaslProtocol.cmdTvOpenUrl, {'url': u});
+                        _tvTextCtrl.clear();
+                        _toast('تم فتح الرابط على التلفاز ✓');
+                      } else {
+                        _toast('أدخل رابطاً يبدأ بـ http أو https');
+                      }
+                    },
+                  ),
                 ],
               ),
-              if (_pcScreenPreview != null) ...[
-                const SizedBox(height: 12),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
-                  child: Image.memory(_pcScreenPreview!, fit: BoxFit.contain),
-                ),
+              if (_tvFrame != null) ...[
+                const SizedBox(height: 10),
+                ClipRRect(borderRadius: BorderRadius.circular(12), child: Image.memory(_tvFrame!, fit: BoxFit.contain)),
               ],
             ],
           ),
         ),
-        const SizedBox(height: 12),
-        GlassCard(
-          glassIntensity: widget.config.glassIntensity,
-          liteMode: widget.config.liteMode,
-          child: Row(
-            children: [
-              Expanded(child: TextField(controller: _pcNotifyCtrl, decoration: const InputDecoration(hintText: 'أرسل تنبيهاً للكمبيوتر...'))),
-              const SizedBox(width: 8),
-              InfinityTapButton(
-                icon: Icons.send_rounded,
-                label: 'إرسال',
-                color: pal.primary,
-                compact: true,
-                onTap: () {
-                  if (_pcNotifyCtrl.text.isNotEmpty) {
-                    _net.sendCommand(WaslProtocol.cmdPcNotify, {'body': _pcNotifyCtrl.text});
-                    _pcNotifyCtrl.clear();
-                  }
-                },
-              ),
-            ],
-          ),
-        ),
       ],
     );
   }
 
-  // =========================================================================
-  // TAB 2: قسم الملفات المرتب والمصنّف
-  // =========================================================================
-  Widget _buildOrganizedFilesTab(WaslPalette pal) {
-    final visible = _files.where((f) => (f['name']?.toString() ?? '').toLowerCase().contains(_fileSearch.toLowerCase())).toList();
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
-          child: Column(
-            children: [
-              TextField(
-                decoration: const InputDecoration(hintText: 'ابحث في ملفاتك لإرسالها للكمبيوتر...', prefixIcon: Icon(Icons.search_rounded)),
-                onChanged: (v) => setState(() => _fileSearch = v),
-              ),
-              const SizedBox(height: 8),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    for (final c in [('all', 'الكل'), ('images', 'صور'), ('audio', 'صوتيات'), ('docs', 'مستندات')])
-                      Padding(
-                        padding: const EdgeInsets.only(left: 8),
-                        child: ChoiceChip(
-                          label: Text(c.$2),
-                          selected: _fileCat == c.$1,
-                          onSelected: (_) async {
-                            setState(() => _fileCat = c.$1);
-                            final list = await AndroidBridge.listPhoneFiles(category: c.$1);
-                            if (mounted) setState(() => _files = list);
-                          },
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: ListView.builder(
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            itemCount: visible.length,
-            itemBuilder: (_, i) {
-              final f = visible[i];
-              final kb = (((f['size'] as num?)?.toInt() ?? 0) / 1024).toStringAsFixed(0);
-              return Card(
-                color: Colors.white.withOpacity(0.05),
-                margin: const EdgeInsets.only(bottom: 8),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                child: ListTile(
-                  leading: Icon(Icons.insert_drive_file_rounded, color: pal.primary),
-                  title: Text(f['name']?.toString() ?? '', maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text('$kb KB • ${f['category']}', style: const TextStyle(fontSize: 11.5, color: WaslTheme.textMuted)),
-                  trailing: IconButton(
-                    icon: Icon(Icons.send_rounded, color: WaslTheme.success),
-                    onPressed: () async {
-                      final b64 = await AndroidBridge.readFileBase64(f['path']?.toString() ?? '');
-                      if (b64 != null) {
-                        _net.sendCommand(WaslProtocol.cmdFileMeta, {'name': f['name']});
-                        _net.sendFrame(WaslProtocol.frameFileToPc, base64Decode(b64));
-                        if (mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تم إرسال ${f['name']} للكمبيوتر')));
-                        }
-                      }
-                    },
-                  ),
-                ),
-              );
-            },
-          ),
-        ),
-      ],
-    );
-  }
+  // ======================= TAB 3: الصلاحيات، الملفات والإعدادات =======================
+  Widget _buildSettingsTab(WaslPalette pal) {
+    final castOk = _perms['screenCapture'] == true;
+    final accOk = _perms['accessibility'] == true;
+    final batOk = _perms['ignoringBattery'] == true;
+    final ovlOk = _perms['overlay'] == true;
+    final permDone = [accOk, castOk, batOk, ovlOk].where((e) => e).length;
 
-  // =========================================================================
-  // TAB 3: فاحص الصلاحيات (بما فيها فتح القفل وMIUI) + استوديو التصميم
-  // =========================================================================
-  Widget _buildHealthAndDesignTab(WaslPalette pal) {
     return ListView(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
       children: [
-        GlassCard(
-          glassIntensity: widget.config.glassIntensity,
-          liteMode: widget.config.liteMode,
+        CleanCard(
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              SectionHeader(
+              CleanSectionTitle(
                 icon: Icons.verified_user_rounded,
-                title: 'فاحص الصلاحيات (للتحكم العميق وفتح شاشة القفل)',
-                color: WaslTheme.success,
-                trailing: IconButton(
-                  icon: const Icon(Icons.refresh_rounded),
-                  onPressed: () async {
-                    final p = await AndroidBridge.checkPermissions();
-                    if (mounted) setState(() => _perms = p);
-                  },
-                ),
+                title: 'الصلاحيات الأساسية ($permDone/4)',
+                color: WaslTheme.ok,
+                trailing: IconButton(icon: const Icon(Icons.refresh_rounded), onPressed: _refreshPerms),
               ),
-              const SizedBox(height: 10),
-              _permTile('خدمة إمكانية الوصول (اللمس وفك القفل)', _perms['accessibility'] == true, () => AndroidBridge.openAccessibilitySettings()),
-              _permTile('استثناء البطارية (للاتصال الدائم 24/7)', _perms['ignoringBattery'] == true, () => AndroidBridge.requestIgnoreBatteryOptimizations()),
-              _permTile('إذن البث الصامت للشاشة', _perms['screenCapture'] == true, () => AndroidBridge.requestScreenCapture()),
-              _permTile('العرض فوق التطبيقات وشاشة القفل', _perms['overlay'] == true, () => AndroidBridge.openSystemSettings('overlay')),
-              _permTile('تعديل سطوع الشاشة تلقائياً', _perms['writeSettings'] == true, () => AndroidBridge.openSystemSettings('write_settings')),
+              _permRow('التحكم الكامل وفتح القفل (الوصول)', accOk, () => AndroidBridge.openAccessibilitySettings()),
+              _permRow('إذن بث ولقطة الشاشة', castOk, _requestCastPermission),
+              _permRow('استثناء البطارية للاتصال الدائم', batOk, () => AndroidBridge.requestIgnoreBatteryOptimizations()),
+              _permRow('الظهور فوق التطبيقات (للافتات والمكالمة)', ovlOk, () => AndroidBridge.openSystemSettings('overlay')),
               const SizedBox(height: 6),
-              InfinityTapButton(
+              ActionTileBtn(
                 icon: Icons.rocket_launch_rounded,
-                label: 'إعدادات التشغيل التلقائي لـ MIUI / Xiaomi',
-                color: WaslTheme.warning,
-                compact: true,
+                label: 'تشغيل تلقائي لهواتف Xiaomi / MIUI',
+                color: WaslTheme.warn,
                 onTap: () => AndroidBridge.openSystemSettings('miui_autostart'),
               ),
             ],
           ),
         ),
         const SizedBox(height: 12),
-        GlassCard(
-          glassIntensity: widget.config.glassIntensity,
-          liteMode: widget.config.liteMode,
+        CleanCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              SectionHeader(icon: Icons.palette_rounded, title: 'استوديو التصميم وحساسية التاتش باد', color: pal.primary),
+              CleanSectionTitle(
+                icon: Icons.system_update_rounded,
+                title: 'التحديث التلقائي من GitHub (v${WaslAutoUpdater.currentVersion})',
+                color: WaslTheme.ok,
+              ),
+              const SizedBox(height: 8),
+              if (_updateInfo != null && _updateInfo!.hasUpdate)
+                ActionTileBtn(
+                  icon: Icons.download_rounded,
+                  label: 'تنزيل التحديث الجديد (${_updateInfo!.latestVersion})',
+                  color: WaslTheme.ok,
+                  onTap: () => AndroidBridge.openUrl(_updateInfo!.assetUrl ?? _updateInfo!.releaseUrl),
+                )
+              else
+                ActionTileBtn(
+                  icon: Icons.refresh_rounded,
+                  label: _checkingUpdate ? 'جاري الفحص...' : 'التحقق من وجود تحديث',
+                  color: pal.primary,
+                  onTap: () async {
+                    setState(() => _checkingUpdate = true);
+                    final info = await WaslAutoUpdater.checkLatest();
+                    if (!mounted) return;
+                    setState(() { _checkingUpdate = false; _updateInfo = info; });
+                    if (info == null) _toast('تعذر الاتصال بـ GitHub');
+                    else if (info.hasUpdate) _toast('يوجد تحديث جديد: ${info.latestVersion}');
+                    else _toast('لديك أحدث إصدار ✓');
+                  },
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        CleanCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              CleanSectionTitle(icon: Icons.palette_rounded, title: 'المظهر ووضع الجهاز', color: pal.primary),
               const SizedBox(height: 10),
               Wrap(
                 spacing: 8,
@@ -867,7 +1050,6 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
                 children: WaslTheme.palettes.values.map((p) => ChoiceChip(
                   label: Text(p.label),
                   selected: widget.config.accentKey == p.key,
-                  avatar: CircleAvatar(backgroundColor: p.primary, radius: 6),
                   onSelected: (_) async {
                     widget.config.accentKey = p.key;
                     await widget.config.save();
@@ -875,21 +1057,25 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
                   },
                 )).toList(),
               ),
-              const SizedBox(height: 12),
-              Text('حساسية لوحة اللمس: ${widget.config.touchSensitivity.toStringAsFixed(2)}x'),
-              Slider(
-                value: widget.config.touchSensitivity,
-                min: 0.8,
-                max: 3.5,
-                onChanged: (v) => setState(() => widget.config.touchSensitivity = v),
-                onChangeEnd: (_) => widget.config.save(),
-              ),
+              const SizedBox(height: 10),
               SwitchListTile(
-                value: widget.config.liteMode,
-                title: const Text('وضع الأداء الخفيف (Lite Mode)'),
-                subtitle: const Text('مُوصى به لهواتف 2GB RAM مثل Redmi 9AT لنعومة قصوى'),
+                contentPadding: EdgeInsets.zero,
+                value: widget.config.glassEffects,
+                title: const Text('تأثيرات الزجاج الخفيف', style: TextStyle(fontSize: 13.5)),
+                subtitle: const Text('اتركها مغلقة لأقل استهلاك بطارية ورام', style: TextStyle(fontSize: 11.5, color: WaslTheme.muted)),
                 onChanged: (v) async {
-                  widget.config.liteMode = v;
+                  widget.config.glassEffects = v;
+                  await widget.config.save();
+                  widget.onConfigChanged();
+                },
+              ),
+              const SizedBox(height: 6),
+              ActionTileBtn(
+                icon: Icons.tv_rounded,
+                label: 'تحويل هذا الجهاز إلى وضع التلفاز (TV)',
+                color: pal.secondary,
+                onTap: () async {
+                  widget.config.deviceMode = 'tv';
                   await widget.config.save();
                   widget.onConfigChanged();
                 },
@@ -897,17 +1083,67 @@ class _PhoneDashboardState extends State<PhoneDashboard> {
             ],
           ),
         ),
+        const SizedBox(height: 12),
+        CleanCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              CleanSectionTitle(
+                icon: Icons.folder_rounded,
+                title: 'ملفاتي (إرسال للكمبيوتر)',
+                color: pal.primary,
+                trailing: IconButton(
+                  icon: const Icon(Icons.refresh_rounded),
+                  onPressed: () async {
+                    final l = await AndroidBridge.listPhoneFiles(category: _fileCat);
+                    if (mounted) setState(() => _files = l);
+                  },
+                ),
+              ),
+              const SizedBox(height: 6),
+              ..._files.take(10).map((f) => ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.insert_drive_file_rounded, color: pal.primary),
+                    title: Text(f['name']?.toString() ?? '', maxLines: 1, overflow: TextOverflow.ellipsis),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.send_rounded, color: WaslTheme.ok),
+                      onPressed: () async {
+                        final b64 = await AndroidBridge.readFileBase64(f['path']?.toString() ?? '');
+                        if (b64 != null) {
+                          try {
+                            _net.sendToRole('pc', WaslProtocol.cmdFileMeta, {'name': f['name']});
+                            _net.sendFrameToRole('pc', WaslProtocol.frameFileToPc, base64Decode(b64));
+                            _toast('تم إرسال ${f['name']} للكمبيوتر');
+                          } catch (_) {
+                            _toast('تعذر قراءة الملف');
+                          }
+                        }
+                      },
+                    ),
+                  )),
+            ],
+          ),
+        ),
       ],
     );
   }
 
-  Widget _permTile(String title, bool ok, VoidCallback onTap) {
+  Widget _permRow(String title, bool ok, VoidCallback onTap) {
     return ListTile(
       dense: true,
       contentPadding: EdgeInsets.zero,
-      leading: Icon(ok ? Icons.check_circle_rounded : Icons.warning_amber_rounded, color: ok ? WaslTheme.success : WaslTheme.warning),
+      leading: Icon(ok ? Icons.check_circle_rounded : Icons.warning_amber_rounded,
+          color: ok ? WaslTheme.ok : WaslTheme.warn),
       title: Text(title, style: const TextStyle(fontSize: 13)),
-      trailing: TextButton(onPressed: onTap, child: Text(ok ? 'مُفعّل' : 'تفعيل')),
+      trailing: FilledButton.tonal(
+        style: FilledButton.styleFrom(
+          backgroundColor: ok ? WaslTheme.ok.withOpacity(0.18) : null,
+          foregroundColor: ok ? WaslTheme.ok : null,
+        ),
+        onPressed: onTap,
+        child: Text(ok ? 'مُفعّل ✓' : 'تفعيل'),
+      ),
     );
   }
 }
