@@ -63,6 +63,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     private val FRAME_CHANNEL = "com.ahmaddragon.wasllink/frames"
     private val EVENT_CHANNEL = "com.ahmaddragon.wasllink/events"
     private val REQ_MEDIA_PROJECTION = 9001
+    private val REQ_PICK_FILE = 9002
 
     private var pendingProjectionResult: MethodChannel.Result? = null
     private var pendingFilePickResult: MethodChannel.Result? = null
