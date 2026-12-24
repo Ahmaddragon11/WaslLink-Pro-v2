@@ -334,7 +334,7 @@ jobs:
             8. Do not create or modify GitHub Releases directly.
 
             The PR must contain only source and test changes required by this repair.
-            EOF
+          EOF
             ISSUE_URL="$(gh issue create \
               --repo '${{ github.repository }}' \
               --title "$TITLE" \
