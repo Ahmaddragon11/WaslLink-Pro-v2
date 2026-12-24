@@ -3,3 +3,7 @@ analyzer:
     deprecated_member_use: ignore
     unused_element: warning
     unused_import: error
+  exclude:
+    - build/**
+    - android/**
+    - windows/**

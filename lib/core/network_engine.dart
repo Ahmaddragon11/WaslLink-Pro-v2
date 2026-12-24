@@ -475,8 +475,7 @@ class WaslNetworkEngine {
       String trustToken = config.trustedPeerToken ?? '';
       if (roleHint != null) {
         final savedPeer = config.savedPeers[roleHint];
-        trustToken = savedPeer?['token']?.toString() ??
-            trustToken;
+        trustToken = savedPeer?['token']?.toString() ?? trustToken;
       }
 
       session.sendJson(WaslProtocol.cmdAuth, {
