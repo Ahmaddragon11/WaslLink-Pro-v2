@@ -94,6 +94,29 @@ def apply_manifest(root: Path, repository: Path) -> None:
             target.unlink()
 
 
+def apply_compatibility_fixes(repository: Path) -> None:
+    network_engine = repository / "lib" / "core" / "network_engine.dart"
+    if not network_engine.is_file():
+        return
+
+    source = network_engine.read_text(encoding="utf-8")
+    old = (
+        "      final trustToken = (roleHint != null ? "
+        "config.savedPeers[roleHint]?['token'] : null) ??\n"
+        "          config.trustedPeerToken ??\n"
+        "          '';\n"
+    )
+    new = (
+        "      String trustToken = config.trustedPeerToken ?? '';\n"
+        "      if (roleHint != null) {\n"
+        "        final savedPeer = config.savedPeers[roleHint];\n"
+        "        trustToken = savedPeer?['token']?.toString() ?? trustToken;\n"
+        "      }\n"
+    )
+    if old in source:
+        network_engine.write_text(source.replace(old, new), encoding="utf-8")
+
+
 def main() -> None:
     if len(sys.argv) != 3:
         fail("Usage: apply_zip_update.py <repository-root> <update.zip>")
@@ -148,6 +171,7 @@ def main() -> None:
     root = project_root(extracted)
     apply_manifest(root, repository)
     copy_tree(root, repository)
+    apply_compatibility_fixes(repository)
     manifest = repository / "update_manifest.json"
     if manifest.is_file():
         manifest.unlink()

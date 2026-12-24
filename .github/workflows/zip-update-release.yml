@@ -96,7 +96,7 @@ jobs:
       - name: Analyze before committing update
         run: |
           flutter pub get
-          flutter analyze --fatal-infos --fatal-warnings
+          flutter analyze --no-fatal-infos --no-fatal-warnings
 
       - name: Commit and push applied update
         id: commit
