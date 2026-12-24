@@ -292,3 +292,55 @@ jobs:
           generate_release_notes: true
           files: |
             release-assets/*
+
+  request-copilot-repair:
+    name: Request autonomous Copilot repair
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ always() && (needs.prepare-update.result == 'failure' || needs.analyze.result == 'failure' || needs.build-android.result == 'failure' || needs.build-windows.result == 'failure') }}
+    needs: [prepare-update, analyze, build-android, build-windows, release]
+    permissions:
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create or reuse repair issue and assign Copilot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          TITLE="Autonomous repair: ZIP update workflow run ${{ github.run_id }}"
+          EXISTING="$(gh issue list --repo '${{ github.repository }}' --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')"
+
+          if [[ -n "$EXISTING" ]]; then
+            ISSUE="$EXISTING"
+          else
+            cat > /tmp/copilot-repair-body.md <<EOF
+            An uploaded ZIP update failed in the automated build pipeline.
+
+            Workflow run: $RUN_URL
+
+            Required outcome:
+            1. Inspect the full failed run and download the relevant logs.
+            2. Apply the smallest complete fix to the Flutter project.
+            3. Add or update focused tests where the failure exposes a bug.
+            4. Run flutter analyze --no-fatal-infos --no-fatal-warnings.
+            5. Build Android with flutter build apk --release --split-per-abi.
+            6. Build Windows with flutter build windows --release.
+            7. Commit the fix to a dedicated branch and open a pull request.
+            8. Do not create or modify GitHub Releases directly.
+
+            The PR must contain only source and test changes required by this repair.
+            EOF
+            ISSUE_URL="$(gh issue create \
+              --repo '${{ github.repository }}' \
+              --title "$TITLE" \
+              --body-file /tmp/copilot-repair-body.md)"
+            ISSUE="${ISSUE_URL##*/}"
+          fi
+
+          gh issue edit "$ISSUE" --repo '${{ github.repository }}' --add-assignee 'copilot-swe-agent[bot]' \
+            || echo "::warning::Copilot agent assignment was unavailable; the repair issue was created"
