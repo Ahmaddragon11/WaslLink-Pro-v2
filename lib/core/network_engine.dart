@@ -472,9 +472,12 @@ class WaslNetworkEngine {
         },
       );
 
-      final trustToken = (roleHint != null ? config.savedPeers[roleHint]?['token'] : null) ??
-          config.trustedPeerToken ??
-          '';
+      String trustToken = config.trustedPeerToken ?? '';
+      if (roleHint != null) {
+        final savedPeer = config.savedPeers[roleHint];
+        trustToken = savedPeer?['token']?.toString() ??
+            trustToken;
+      }
 
       session.sendJson(WaslProtocol.cmdAuth, {
         'pin': pin.trim(),

@@ -87,6 +87,17 @@ jobs:
           git diff --check
           echo "Project structure preflight passed"
 
+      - name: Set up Flutter for preflight
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+          cache: true
+
+      - name: Analyze before committing update
+        run: |
+          flutter pub get
+          flutter analyze --fatal-infos --fatal-warnings
+
       - name: Commit and push applied update
         id: commit
         shell: bash
