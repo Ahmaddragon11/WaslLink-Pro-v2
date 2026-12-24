@@ -245,7 +245,7 @@ class WindowsController {
       {String subFolder = 'Downloads\\WaslLink'}) async {
     try {
       final home = Platform.environment['USERPROFILE'] ?? '.';
-      final dir = Directory('\$home\\\$subFolder');
+      final dir = Directory('$home\\$subFolder');
       if (!await dir.exists()) await dir.create(recursive: true);
       final rawBase = fileName.split(RegExp(r'[/\\]')).last;
       final safe = rawBase
@@ -253,7 +253,7 @@ class WindowsController {
           .replaceAll('..', '_')
           .trim();
       final finalName = safe.isEmpty ? 'received_file.bin' : safe;
-      final file = File('\${dir.path}\\\$finalName');
+      final file = File('${dir.path}\\$finalName');
       await file.writeAsBytes(bytes);
       return file.path;
     } catch (_) {
@@ -309,6 +309,198 @@ Add-Type -AssemblyName System.Drawing
         '\$s.Dispose()';
     try {
       await Process.run('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script]);
+    } catch (_) {}
+  }
+
+  String getWaslDownloadsDir() {
+    final home = Platform.environment['USERPROFILE'] ?? '.';
+    return '$home\\Downloads\\WaslLink';
+  }
+
+  Future<String?> prepareIncomingFilePath(String fileName) async {
+    try {
+      final dir = Directory(getWaslDownloadsDir());
+      if (!await dir.exists()) await dir.create(recursive: true);
+      final rawBase = fileName.split(RegExp(r'[/\\]')).last;
+      final safe = rawBase
+          .replaceAll(RegExp(r'[<>:"/\\|?*]'), '_')
+          .replaceAll('..', '_')
+          .trim();
+      final finalName = safe.isEmpty ? 'received_${DateTime.now().millisecondsSinceEpoch}.bin' : safe;
+      return '${dir.path}\\$finalName';
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> pickLocalFiles() async {
+    if (!Platform.isWindows) return [];
+    try {
+      const script = r"""
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object System.Windows.Forms.OpenFileDialog
+$f.Multiselect = $true
+$f.Title = 'اختر ملفاً أو عدة ملفات للإرسال عبر وصل لينك'
+if ($f.ShowDialog() -eq 'OK') {
+  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+  $f.FileNames | ForEach-Object { Write-Output $_ }
+}
+""";
+      final res = await Process.run('powershell', ['-NoProfile', '-STA', '-Command', script]);
+      final lines = res.stdout.toString().split(RegExp(r'\r?\n')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+      final out = <Map<String, dynamic>>[];
+      for (final p in lines) {
+        final f = File(p);
+        if (await f.exists()) {
+          final st = await f.stat();
+          out.add({
+            'name': p.split(RegExp(r'[/\\]')).last,
+            'path': p,
+            'size': st.size,
+          });
+        }
+      }
+      return out;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> listPcFiles({String folder = 'received'}) async {
+    final home = Platform.environment['USERPROFILE'] ?? '.';
+    final targetPath = switch (folder) {
+      'downloads' => '$home\\Downloads',
+      'desktop' => '$home\\Desktop',
+      'documents' => '$home\\Documents',
+      'pictures' => '$home\\Pictures',
+      _ => getWaslDownloadsDir(),
+    };
+    final dir = Directory(targetPath);
+    if (!await dir.exists()) {
+      if (folder == 'received') await dir.create(recursive: true);
+      return [];
+    }
+    final list = <Map<String, dynamic>>[];
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is File) {
+          final st = await entity.stat();
+          final name = entity.path.split(RegExp(r'[/\\]')).last;
+          list.add({
+            'name': name,
+            'path': entity.path,
+            'size': st.size,
+            'modifiedMs': st.modified.millisecondsSinceEpoch,
+          });
+        }
+      }
+      list.sort((a, b) => ((b['modifiedMs'] as int?) ?? 0).compareTo((a['modifiedMs'] as int?) ?? 0));
+    } catch (_) {}
+    return list.take(120).toList();
+  }
+
+  Future<bool> openLocalFile(String path) async {
+    if (!Platform.isWindows || path.trim().isEmpty) return false;
+    try {
+      final f = File(path);
+      if (!await f.exists()) return false;
+      final b64 = base64Encode(utf8.encode(f.path));
+      await Process.run('powershell', [
+        '-NoProfile',
+        '-WindowStyle',
+        'Hidden',
+        '-Command',
+        '\$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("$b64")); Start-Process -FilePath \$p',
+      ]);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> openFolder(String folderPath) async {
+    if (!Platform.isWindows) return false;
+    try {
+      final dir = Directory(folderPath);
+      if (!await dir.exists()) await dir.create(recursive: true);
+      await Process.run('explorer', [dir.path]);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> deleteReceivedFile(String path) async {
+    try {
+      final root = Directory(getWaslDownloadsDir()).absolute.path.toLowerCase();
+      final f = File(path).absolute;
+      if (!f.path.toLowerCase().startsWith(root)) return false;
+      if (await f.exists()) {
+        await f.delete();
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  Future<Map<String, dynamic>> getPcDiagnostics() async {
+    if (!Platform.isWindows) return {};
+    try {
+      const script = r"""
+$os = Get-CimInstance Win32_OperatingSystem
+$totalRam = [math]::Round($os.TotalVisibleMemorySize / 1024)
+$freeRam = [math]::Round($os.FreePhysicalMemory / 1024)
+$ramPct = if ($totalRam -gt 0) { [math]::Round((($totalRam - $freeRam) / $totalRam) * 100) } else { 0 }
+$disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+$diskTotal = [math]::Round($disk.Size / 1GB, 1)
+$diskFree = [math]::Round($disk.FreeSpace / 1GB, 1)
+$diskPct = if ($disk.Size -gt 0) { [math]::Round((($disk.Size - $disk.FreeSpace) / $disk.Size) * 100) } else { 0 }
+$up = [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalMinutes)
+"$ramPct|$totalRam|$diskPct|$diskFree|$diskTotal|$up|$env:COMPUTERNAME"
+""";
+      final res = await Process.run('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script]);
+      final parts = res.stdout.toString().trim().split('|');
+      if (parts.length >= 7) {
+        return {
+          'ramPercent': int.tryParse(parts[0]) ?? 0,
+          'ramTotalMb': int.tryParse(parts[1]) ?? 0,
+          'diskPercent': int.tryParse(parts[2]) ?? 0,
+          'diskFreeGb': double.tryParse(parts[3]) ?? 0,
+          'diskTotalGb': double.tryParse(parts[4]) ?? 0,
+          'uptimeMin': int.tryParse(parts[5]) ?? 0,
+          'hostName': parts[6],
+        };
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  Future<void> launchPcQuickApp(String appKey) async {
+    if (!Platform.isWindows) return;
+    try {
+      switch (appKey) {
+        case 'explorer':
+          await Process.run('explorer', []);
+          break;
+        case 'downloads':
+          await openFolder(getWaslDownloadsDir());
+          break;
+        case 'notepad':
+          await Process.start('notepad', []);
+          break;
+        case 'calc':
+          await Process.start('calc', []);
+          break;
+        case 'chrome':
+          await Process.run('cmd', ['/c', 'start', '', 'chrome']);
+          break;
+        case 'edge':
+          await Process.run('cmd', ['/c', 'start', '', 'msedge']);
+          break;
+        case 'settings':
+          await Process.run('cmd', ['/c', 'start', '', 'ms-settings:']);
+          break;
+      }
     } catch (_) {}
   }
 }

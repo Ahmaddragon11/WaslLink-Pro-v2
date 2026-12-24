@@ -63,7 +63,7 @@ class _WaslLinkHomeAppState extends State<WaslLinkHomeApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'وصل لينك هوم — WaslLink Home v6.0',
+      title: 'وصل لينك ألتيميت — WaslLink Ultimate v8.0',
       debugShowCheckedModeBanner: false,
       locale: const Locale('ar'),
       supportedLocales: const [Locale('ar'), Locale('en')],

@@ -50,6 +50,11 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.RandomAccessFile
+import java.io.FileOutputStream
+import androidx.core.content.FileProvider
+import android.webkit.MimeTypeMap
+import android.provider.OpenableColumns
 import java.util.Locale
 import kotlin.math.sqrt
 
@@ -60,6 +65,8 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     private val REQ_MEDIA_PROJECTION = 9001
 
     private var pendingProjectionResult: MethodChannel.Result? = null
+    private var pendingFilePickResult: MethodChannel.Result? = null
+    private val incomingStreams = HashMap<String, Pair<File, FileOutputStream>>()
     private var tts: TextToSpeech? = null
     private var activeSiren: Ringtone? = null
     private var torchStrobeRunning = false
@@ -73,6 +80,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     private var motionAlarmSiren = true
     private var motionThreshold = 2.6f
     private var lastMotionAlertMs = 0L
+    private var pendingQrLink: String? = null
 
     companion object {
         @Volatile
@@ -87,6 +95,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        extractQrFromIntent(intent)
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 val ar = tts?.setLanguage(Locale("ar"))
@@ -542,6 +551,61 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                         val key = call.argument<String>("key") ?: ""
                         result.success(performTvRemoteAction(key))
                     }
+
+                    "pickLocalFile" -> {
+                        pendingFilePickResult = result
+                        try {
+                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "*/*"
+                            }
+                            startActivityForResult(intent, REQ_PICK_FILE)
+                        } catch (_: Exception) {
+                            pendingFilePickResult = null
+                            result.success(null)
+                        }
+                    }
+                    "readFileChunk" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        val offset = (call.argument<Number>("offset") ?: 0).toLong()
+                        val length = (call.argument<Number>("length") ?: 262144).toInt().coerceIn(1024, 1024 * 1024)
+                        result.success(readChunkBase64(path, offset, length))
+                    }
+                    "beginIncomingFile" -> {
+                        val id = call.argument<String>("id") ?: ""
+                        val name = call.argument<String>("name") ?: "file.bin"
+                        result.success(beginIncomingStream(id, name))
+                    }
+                    "appendIncomingChunk" -> {
+                        val id = call.argument<String>("id") ?: ""
+                        val b64 = call.argument<String>("b64") ?: ""
+                        result.success(appendIncomingStream(id, b64))
+                    }
+                    "finishIncomingFile" -> {
+                        val id = call.argument<String>("id") ?: ""
+                        result.success(finishIncomingStream(id))
+                    }
+                    "cancelIncomingFile" -> {
+                        val id = call.argument<String>("id") ?: ""
+                        cancelIncomingStream(id)
+                        result.success(true)
+                    }
+                    "listReceivedFiles" -> {
+                        result.success(listWaslReceivedFiles())
+                    }
+                    "openLocalFile" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        result.success(openLocalFileExternal(path))
+                    }
+                    "deleteLocalFile" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        result.success(deleteWaslReceivedFile(path))
+                    }
+                    "getInitialQrLink" -> {
+                        val link = pendingQrLink
+                        pendingQrLink = null
+                        result.success(link)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -553,7 +617,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 "overlay" -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
                 "write_settings" -> Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName"))
                 "battery" -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                "miui_autostart" -> Intent().apply {
+                "miui_autostart", "autostart" -> Intent().apply {
                     component = ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
                 }
                 else -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
@@ -894,6 +958,37 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK_FILE) {
+            val cb = pendingFilePickResult
+            pendingFilePickResult = null
+            if (resultCode == Activity.RESULT_OK && data?.data != null) {
+                val uri = data.data!!
+                try {
+                    var name = "selected_file.bin"
+                    var size = 0L
+                    contentResolver.query(uri, null, null, null, null)?.use { c ->
+                        val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (c.moveToFirst()) {
+                            if (nameIdx >= 0) name = c.getString(nameIdx) ?: name
+                            if (sizeIdx >= 0) size = c.getLong(sizeIdx)
+                        }
+                    }
+                    val safeName = name.replace(Regex("[<>:\"/\\|?*]"), "_")
+                    val cacheDir = File(cacheDir, "wasl_picked").apply { if (!exists()) mkdirs() }
+                    val outFile = File(cacheDir, "${System.currentTimeMillis()}_$safeName")
+                    contentResolver.openInputStream(uri)?.use { inp ->
+                        FileOutputStream(outFile).use { out -> inp.copyTo(out) }
+                    }
+                    cb?.success(mapOf("name" to safeName, "path" to outFile.absolutePath, "size" to outFile.length()))
+                } catch (_: Exception) {
+                    cb?.success(null)
+                }
+            } else {
+                cb?.success(null)
+            }
+            return
+        }
         if (requestCode == REQ_MEDIA_PROJECTION) {
             if (resultCode == Activity.RESULT_OK && data != null) {
                 val svc = Intent(this, ScreenCaptureService::class.java).apply {
@@ -930,6 +1025,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         val acc = ControlAccessibilityService.instance
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         return when (key) {
+            "power" -> acc?.performGlobal(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN) ?: false
             "home" -> acc?.performGlobal(AccessibilityService.GLOBAL_ACTION_HOME) ?: false
             "back" -> acc?.performGlobal(AccessibilityService.GLOBAL_ACTION_BACK) ?: false
             "menu", "settings" -> {
@@ -939,14 +1035,15 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 } catch (_: Exception) { false }
             }
             "recents" -> acc?.performGlobal(AccessibilityService.GLOBAL_ACTION_RECENTS) ?: false
-            "up" -> acc?.swipeNormalized(0.5f, 0.65f, 0.5f, 0.35f, 160L) ?: false
-            "down" -> acc?.swipeNormalized(0.5f, 0.35f, 0.5f, 0.65f, 160L) ?: false
-            "left" -> acc?.swipeNormalized(0.65f, 0.5f, 0.35f, 0.5f, 160L) ?: false
-            "right" -> acc?.swipeNormalized(0.35f, 0.5f, 0.65f, 0.5f, 160L) ?: false
-            "ok" -> acc?.tapNormalized(0.5f, 0.5f, 60L) ?: false
+            "up", "down", "left", "right", "ok" -> acc?.tvNavigate(key) ?: false
+            "notifications" -> acc?.performGlobal(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS) ?: false
+            "quick_settings" -> acc?.performGlobal(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS) ?: false
+            "rewind" -> { dispatchMediaCode(KeyEvent.KEYCODE_MEDIA_REWIND); true }
+            "fast_forward" -> { dispatchMediaCode(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD); true }
+            "stop" -> { dispatchMediaCode(KeyEvent.KEYCODE_MEDIA_STOP); true }
             "vol_up" -> { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI); true }
             "vol_down" -> { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI); true }
-            "vol_mute" -> {
+            "vol_mute", "mute" -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
                 } else {
@@ -973,11 +1070,140 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         }
     }
 
+    private fun dispatchMediaCode(code: Int) {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractQrFromIntent(intent)
+    }
+
+    private fun extractQrFromIntent(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (uri.scheme == "wasllink" && uri.host == "connect") {
+            val full = uri.toString()
+            pendingQrLink = full
+            emitNativeEvent(mapOf("type" to "qr_connect", "uri" to full))
+        }
+    }
+
     override fun onDestroy() {
         sensorManager?.unregisterListener(this)
         tts?.shutdown()
         mediaPlayer?.release()
         activeSiren?.stop()
         super.onDestroy()
+    }
+
+    private fun waslDownloadsDir(): File {
+        val base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val dir = File(base, "WaslLink")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun readChunkBase64(path: String, offset: Long, length: Int): String? {
+        return try {
+            val f = File(path).canonicalFile
+            val allowed = listOf(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+                cacheDir
+            ).mapNotNull { try { it?.canonicalPath } catch (_: Exception) { null } }
+            if (!allowed.any { f.path.startsWith(it) } || !f.isFile || !f.exists()) return null
+            RandomAccessFile(f, "r").use { raf ->
+                if (offset >= raf.length()) return ""
+                raf.seek(offset)
+                val toRead = minOf(length.toLong(), raf.length() - offset).toInt()
+                val buf = ByteArray(toRead)
+                val read = raf.read(buf)
+                if (read <= 0) "" else Base64.encodeToString(if (read == toRead) buf else buf.copyOf(read), Base64.NO_WRAP)
+            }
+        } catch (_: Exception) { null }
+    }
+
+    private fun beginIncomingStream(id: String, name: String): Boolean {
+        return try {
+            val dir = waslDownloadsDir().canonicalFile
+            val safe = name.substringAfterLast('/').substringAfterLast('\\')
+                .replace(Regex("[<>:\"/\\|?*]"), "_").replace("..", "_").trim()
+                .ifEmpty { "file_${System.currentTimeMillis()}.bin" }
+            val outFile = File(dir, safe).canonicalFile
+            if (!outFile.path.startsWith(dir.path)) return false
+            incomingStreams[id] = Pair(outFile, FileOutputStream(outFile))
+            true
+        } catch (_: Exception) { false }
+    }
+
+    private fun appendIncomingStream(id: String, b64: String): Boolean {
+        return try {
+            val pair = incomingStreams[id] ?: return false
+            val bytes = Base64.decode(b64, Base64.DEFAULT)
+            pair.second.write(bytes)
+            true
+        } catch (_: Exception) { false }
+    }
+
+    private fun finishIncomingStream(id: String): String? {
+        val pair = incomingStreams.remove(id) ?: return null
+        return try {
+            pair.second.flush()
+            pair.second.close()
+            pair.first.absolutePath
+        } catch (_: Exception) { null }
+    }
+
+    private fun cancelIncomingStream(id: String) {
+        val pair = incomingStreams.remove(id) ?: return
+        try {
+            pair.second.close()
+            if (pair.first.exists()) pair.first.delete()
+        } catch (_: Exception) {}
+    }
+
+    private fun listWaslReceivedFiles(): List<Map<String, Any>> {
+        val dir = waslDownloadsDir()
+        val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: emptyList()
+        return files.take(120).map { f ->
+            mapOf(
+                "name" to f.name,
+                "path" to f.absolutePath,
+                "size" to f.length(),
+                "modifiedMs" to f.lastModified()
+            )
+        }
+    }
+
+    private fun openLocalFileExternal(path: String): Boolean {
+        return try {
+            val f = File(path)
+            if (!f.exists() || !f.isFile) return false
+            val ext = f.extension.lowercase()
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", f)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(Intent.createChooser(intent, "فتح الملف باستخدام"))
+            true
+        } catch (_: Exception) { false }
+    }
+
+    private fun deleteWaslReceivedFile(path: String): Boolean {
+        return try {
+            val root = waslDownloadsDir().canonicalPath
+            val f = File(path).canonicalFile
+            if (!f.path.startsWith(root)) return false
+            f.exists() && f.delete()
+        } catch (_: Exception) { false }
     }
 }

@@ -1,7 +1,7 @@
 name: wasllink
-description: WaslLink Home v6.0 — نظام ربط وتحكم محلي لـ 3 أجهزة (كمبيوتر + هاتف + تلفاز) بدون إنترنت
+description: WaslLink Ultimate v7.0 — التحكم الشامل لـ 3 أجهزة (كمبيوتر + هاتف + تلفاز) بالربط الدائم و QR Code بدون إنترنت
 publish_to: 'none'
-version: 6.3.0+10
+version: 8.0.0+12
 
 environment:
   sdk: '>=3.2.0 <4.0.0'

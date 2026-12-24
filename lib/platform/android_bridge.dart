@@ -383,4 +383,85 @@ class AndroidBridge {
     if (!Platform.isAndroid) return false;
     return (await _channel.invokeMethod<bool>('tvRemoteKey', {'key': key})) ?? false;
   }
+
+  static Future<String?> getInitialQrLink() async {
+    if (!Platform.isAndroid) return null;
+    return await _channel.invokeMethod<String>('getInitialQrLink');
+  }
+
+  static Future<Map<String, dynamic>?> pickLocalFile() async {
+    try {
+      final res = await _channel.invokeMethod('pickLocalFile');
+      if (res is Map) return Map<String, dynamic>.from(res);
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<String?> readFileChunk(String path, int offset, int length) async {
+    try {
+      return await _channel.invokeMethod<String>('readFileChunk', {
+        'path': path,
+        'offset': offset,
+        'length': length,
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<bool> beginIncomingFile(String id, String name) async {
+    try {
+      return await _channel.invokeMethod<bool>('beginIncomingFile', {'id': id, 'name': name}) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> appendIncomingChunk(String id, String b64) async {
+    try {
+      return await _channel.invokeMethod<bool>('appendIncomingChunk', {'id': id, 'b64': b64}) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<String?> finishIncomingFile(String id) async {
+    try {
+      return await _channel.invokeMethod<String>('finishIncomingFile', {'id': id});
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> cancelIncomingFile(String id) async {
+    try {
+      await _channel.invokeMethod('cancelIncomingFile', {'id': id});
+    } catch (_) {}
+  }
+
+  static Future<List<Map<String, dynamic>>> listReceivedFiles() async {
+    try {
+      final res = await _channel.invokeMethod<List<dynamic>>('listReceivedFiles');
+      if (res == null) return [];
+      return res.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  static Future<bool> openLocalFile(String path) async {
+    try {
+      return await _channel.invokeMethod<bool>('openLocalFile', {'path': path}) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> deleteLocalFile(String path) async {
+    try {
+      return await _channel.invokeMethod<bool>('deleteLocalFile', {'path': path}) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
 }

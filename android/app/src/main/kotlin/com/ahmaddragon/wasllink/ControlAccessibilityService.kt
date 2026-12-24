@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.view.Display
+import android.view.View
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.io.ByteArrayOutputStream
@@ -280,6 +281,139 @@ class ControlAccessibilityService : AccessibilityService() {
             }
         }
         return null
+    }
+
+
+    /// تنقل حقيقي لأجهزة Android TV / Google TV عبر Focus Traversal (وليس سحب اللمس)
+    fun tvNavigate(dir: String): Boolean {
+        val roots = getAllRoots()
+        if (roots.isEmpty()) return false
+
+        val current = roots.firstNotNullOfOrNull { r ->
+            r.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?: r.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+        }
+
+        if (dir == "ok") {
+            if (current != null) {
+                if (current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                var p = current.parent
+                while (p != null) {
+                    if (p.isClickable && p.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                    p = p.parent
+                }
+                val r = Rect()
+                current.getBoundsInScreen(r)
+                if (r.width() > 4 && r.height() > 4) {
+                    val dm = resources.displayMetrics
+                    return tapNormalized(r.centerX().toFloat() / dm.widthPixels, r.centerY().toFloat() / dm.heightPixels, 60L)
+                }
+            }
+            return tapNormalized(0.5f, 0.5f, 60L)
+        }
+
+        val focusDir = when (dir) {
+            "up" -> View.FOCUS_UP
+            "down" -> View.FOCUS_DOWN
+            "left" -> View.FOCUS_LEFT
+            "right" -> View.FOCUS_RIGHT
+            else -> return false
+        }
+
+        // 1. محاولة Android focusSearch المباشرة
+        val direct = current?.focusSearch(focusDir)
+        if (direct != null && focusNode(direct)) return true
+
+        // 2. البحث الهندسي الذكي عن أقرب عنصر قابل للتركيز في الاتجاه المطلوب
+        val candidates = mutableListOf<AccessibilityNodeInfo>()
+        for (root in roots) {
+            collectFocusableNodes(root, candidates, 0)
+        }
+        if (candidates.isEmpty()) {
+            return fallbackTvScrollOrSwipe(dir, roots)
+        }
+
+        if (current == null) {
+            return focusNode(candidates.first())
+        }
+
+        val curRect = Rect()
+        current.getBoundsInScreen(curRect)
+        val cx = curRect.centerX()
+        val cy = curRect.centerY()
+
+        var best: AccessibilityNodeInfo? = null
+        var bestScore = Long.MAX_VALUE
+        val r = Rect()
+        for (node in candidates) {
+            if (node == current) continue
+            node.getBoundsInScreen(r)
+            if (r.width() < 8 || r.height() < 8) continue
+            val nx = r.centerX()
+            val ny = r.centerY()
+            val dx = nx - cx
+            val dy = ny - cy
+            val valid = when (dir) {
+                "up" -> dy < -12
+                "down" -> dy > 12
+                "left" -> dx < -12
+                "right" -> dx > 12
+                else -> false
+            }
+            if (!valid) continue
+            val primary = if (dir == "up" || dir == "down") kotlin.math.abs(dy).toLong() else kotlin.math.abs(dx).toLong()
+            val ortho = if (dir == "up" || dir == "down") kotlin.math.abs(dx).toLong() else kotlin.math.abs(dy).toLong()
+            val score = primary * primary + (ortho * ortho * 4L)
+            if (score < bestScore) {
+                bestScore = score
+                best = node
+            }
+        }
+        if (best != null && focusNode(best)) return true
+        return fallbackTvScrollOrSwipe(dir, roots)
+    }
+
+    private fun focusNode(node: AccessibilityNodeInfo): Boolean {
+        val f1 = node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val f2 = node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)
+        return f1 || f2
+    }
+
+    private fun collectFocusableNodes(node: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>, depth: Int) {
+        if (node == null || depth > 14 || out.size > 160) return
+        if (node.isVisibleToUser && (node.isFocusable || node.isClickable)) {
+            out.add(node)
+        }
+        for (i in 0 until node.childCount) {
+            collectFocusableNodes(node.getChild(i), out, depth + 1)
+        }
+    }
+
+    private fun fallbackTvScrollOrSwipe(dir: String, roots: List<AccessibilityNodeInfo>): Boolean {
+        val scrollAct = if (dir == "down" || dir == "right") {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        } else {
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        }
+        for (root in roots) {
+            if (tryScrollRecursive(root, scrollAct, 0)) return true
+        }
+        return when (dir) {
+            "up" -> swipeNormalized(0.5f, 0.35f, 0.5f, 0.70f, 180L)
+            "down" -> swipeNormalized(0.5f, 0.70f, 0.5f, 0.35f, 180L)
+            "left" -> swipeNormalized(0.35f, 0.5f, 0.70f, 0.5f, 180L)
+            "right" -> swipeNormalized(0.70f, 0.5f, 0.35f, 0.5f, 180L)
+            else -> false
+        }
+    }
+
+    private fun tryScrollRecursive(node: AccessibilityNodeInfo?, action: Int, depth: Int): Boolean {
+        if (node == null || depth > 10) return false
+        if (node.isScrollable && node.performAction(action)) return true
+        for (i in 0 until node.childCount) {
+            if (tryScrollRecursive(node.getChild(i), action, depth + 1)) return true
+        }
+        return false
     }
 
     fun takeSilentScreenshot(callback: (ByteArray?) -> Unit) {

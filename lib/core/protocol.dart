@@ -15,6 +15,7 @@ class WaslProtocol {
   static const int frameFileToPc = 5;
   static const int frameTvScreenshot = 6;
   static const int frameTvLive = 7;
+  static const int frameFileChunk = 8;
 
   // المصادقة والربط الدائم والفحص الشامل
   static const String cmdAuth = 'auth';
@@ -113,6 +114,20 @@ class WaslProtocol {
   static const String cmdPcOpenUrl = 'pc_open_url';
   static const String cmdPcScreenshot = 'pc_screenshot';
   static const String cmdPcNotify = 'pc_notify';
+
+
+  // نقل الملفات المتقدم بالتدفق الجزئي (Chunked Transfer) + تصفح الكمبيوتر + التشخيص
+  static const String cmdFileTransferStart = 'file_transfer_start';
+  static const String cmdFileTransferComplete = 'file_transfer_complete';
+  static const String cmdFileTransferCancel = 'file_transfer_cancel';
+  static const String cmdFileTransferError = 'file_transfer_error';
+  static const String cmdPcListFiles = 'pc_list_files';
+  static const String cmdPcFilesResponse = 'pc_files_response';
+  static const String cmdPcPullFile = 'pc_pull_file';
+  static const String cmdPcDiagnostics = 'pc_diagnostics';
+  static const String cmdPcDiagnosticsResponse = 'pc_diagnostics_response';
+  static const String cmdPcLaunchApp = 'pc_launch_app';
+  static const String cmdSharedNote = 'shared_note';
 
   static const String cmdAck = 'ack';
 

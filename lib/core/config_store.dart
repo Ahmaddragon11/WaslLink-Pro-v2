@@ -61,7 +61,7 @@ class WaslConfigStore {
   static Future<File> _configFile() async {
     String baseDir;
     if (Platform.isWindows) {
-      baseDir = '${Platform.environment['APPDATA'] ?? Directory.current.path}\WaslLink';
+      baseDir = '${Platform.environment['APPDATA'] ?? Directory.current.path}${Platform.pathSeparator}WaslLink';
     } else {
       baseDir = Directory.systemTemp.parent.path;
       if (!Directory(baseDir).existsSync()) baseDir = Directory.systemTemp.path;

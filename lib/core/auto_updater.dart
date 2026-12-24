@@ -21,7 +21,7 @@ class UpdateInfo {
 
 /// فاحص التحديثات التلقائي من GitHub Releases (بدون أي مكتبات إضافية)
 class WaslAutoUpdater {
-  static const String currentVersion = '6.3.0';
+  static const String currentVersion = '8.0.0';
   static const String repoOwner = 'Ahmaddragon11';
   static const String repoName = 'WaslLink-Pro-v2';
 
