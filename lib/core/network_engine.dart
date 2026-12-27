@@ -18,6 +18,7 @@ class WaslSession {
   String peerName = 'جهاز متصل';
   String peerId = '';
   String peerRole = 'phone'; // pc | phone | tv
+  String peerOs = 'unknown'; // windows | linux | macos | android | android_tv | ios
 
   WaslSession(this.socket, this.remoteIp);
 
@@ -222,6 +223,7 @@ class WaslNetworkEngine {
                     'device_id': config.deviceId,
                     'device_name': config.deviceName,
                     'role': deviceRole,
+        'os': deviceRole == 'tv' ? 'android_tv' : Platform.operatingSystem,
                     'trust_token': issuedToken,
                   });
                   _emitPeers();
@@ -484,6 +486,7 @@ class WaslNetworkEngine {
         'device_id': config.deviceId,
         'device_name': config.deviceName,
         'role': deviceRole,
+        'os': deviceRole == 'tv' ? 'android_tv' : Platform.operatingSystem,
       });
 
       final ok = await completer.future

@@ -774,3 +774,223 @@ class TransferTaskTile extends StatelessWidget {
     );
   }
 }
+
+
+/// شعار التطبيق الجديد المولّد بالذكاء الاصطناعي بحجم خفيف وأنيق
+class WaslBrandIcon extends StatelessWidget {
+  final double size;
+  const WaslBrandIcon({super.key, this.size = 30});
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(size * 0.24),
+      child: Image.asset(
+        'assets/app_icon.png',
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => Icon(Icons.hub_rounded, size: size, color: Theme.of(context).colorScheme.primary),
+      ),
+    );
+  }
+}
+
+/// حاوية تقليب صفحات ثلاثية الأبعاد (مثل صفحات الكتاب) — تدعم السحب باليد أو الضغط على زر واحد
+class BookFlipPager extends StatelessWidget {
+  final PageController controller;
+  final List<Widget> pages;
+  final ValueChanged<int>? onPageChanged;
+
+  const BookFlipPager({
+    super.key,
+    required this.controller,
+    required this.pages,
+    this.onPageChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return PageView.builder(
+      controller: controller,
+      physics: const BouncingScrollPhysics(),
+      itemCount: pages.length,
+      onPageChanged: onPageChanged,
+      itemBuilder: (context, index) {
+        return AnimatedBuilder(
+          animation: controller,
+          builder: (context, child) {
+            double page = index.toDouble();
+            if (controller.position.haveDimensions && controller.page != null) {
+              page = controller.page!;
+            }
+            final delta = (index - page).clamp(-1.0, 1.0);
+            final absDelta = delta.abs();
+            // دوران ثلاثي الأبعاد كصفحة كتاب مع تلاشي ناعم وتقليص طفيف في العمق
+            final matrix = Matrix4.identity()
+              ..setEntry(3, 2, 0.0014)
+              ..rotateY(delta * 0.62)
+              ..scale(1.0 - (absDelta * 0.06), 1.0 - (absDelta * 0.04));
+
+            return Opacity(
+              opacity: (1.0 - (absDelta * 0.45)).clamp(0.35, 1.0),
+              child: Transform(
+                alignment: delta >= 0 ? Alignment.centerLeft : Alignment.centerRight,
+                transform: matrix,
+                child: child,
+              ),
+            );
+          },
+          child: pages[index],
+        );
+      },
+    );
+  }
+}
+
+/// بطاقة مسرح الجهاز المرئية (تُبرز الجهاز المستهدف ونظام تشغيله وحالته بتصميم رحب)
+class DeviceStageCard extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String osLabel;
+  final String status;
+  final bool connected;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const DeviceStageCard({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.osLabel,
+    required this.status,
+    required this.connected,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = Theme.of(context).colorScheme.primary;
+    final stateColor = connected ? WaslTheme.success : WaslTheme.textSecondary;
+    return Material(
+      color: selected ? accent.withValues(alpha: 0.14) : WaslTheme.surface,
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 220),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: selected ? accent : WaslTheme.border,
+              width: selected ? 1.8 : 1,
+            ),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: (connected ? WaslTheme.success : accent).withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(13),
+                ),
+                child: Icon(icon, size: 24, color: connected ? WaslTheme.success : accent),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 2),
+                    Row(
+                      children: [
+                        Container(width: 7, height: 7, decoration: BoxDecoration(color: stateColor, shape: BoxShape.circle)),
+                        const SizedBox(width: 5),
+                        Flexible(
+                          child: Text(
+                            '$osLabel • $status',
+                            style: TextStyle(fontSize: 11.5, color: stateColor, fontWeight: FontWeight.w600),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              if (selected) Icon(Icons.auto_stories_rounded, size: 18, color: accent),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// شريط مؤشر صفحات الكتاب مع زر تقليب بضغطة واحدة
+class BookFlipBar extends StatelessWidget {
+  final int currentPage;
+  final List<String> labels;
+  final VoidCallback onFlipNext;
+  final ValueChanged<int> onJumpTo;
+
+  const BookFlipBar({
+    super.key,
+    required this.currentPage,
+    required this.labels,
+    required this.onFlipNext,
+    required this.onJumpTo,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = Theme.of(context).colorScheme.primary;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: WaslTheme.surface,
+        border: Border(top: BorderSide(color: WaslTheme.border)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: List.generate(labels.length, (i) {
+                  final active = i == currentPage;
+                  return Padding(
+                    padding: const EdgeInsets.only(left: 6),
+                    child: ChoiceChip(
+                      label: Text(labels[i], style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                      selected: active,
+                      onSelected: (_) => onJumpTo(i),
+                    ),
+                  );
+                }),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          FilledButton.icon(
+            onPressed: onFlipNext,
+            style: FilledButton.styleFrom(
+              backgroundColor: accent,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+            icon: const Icon(Icons.menu_book_rounded, size: 16),
+            label: const Text('اقلب', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800)),
+          ),
+        ],
+      ),
+    );
+  }
+}

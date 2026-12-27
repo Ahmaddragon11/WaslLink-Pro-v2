@@ -17,27 +17,31 @@ Future<void> main() async {
     isTv = await AndroidBridge.isTvDevice();
   }
   final defaultName = Platform.isWindows
-      ? (Platform.environment['COMPUTERNAME'] ?? 'الكمبيوتر')
-      : (isTv ? 'تلفاز المنزل' : 'هاتف الأندرويد');
+      ? (Platform.environment['COMPUTERNAME'] ?? 'كمبيوتر Windows')
+      : Platform.isMacOS
+          ? (Platform.localHostname)
+          : Platform.isLinux
+              ? (Platform.localHostname)
+              : (isTv ? 'تلفاز المنزل' : (Platform.isIOS ? 'هاتف iPhone' : 'هاتف الأندرويد'));
   final cfg = await WaslConfigStore.load(defaultName: defaultName);
-  runApp(WaslLinkHomeApp(initialConfig: cfg, detectedTv: isTv));
+  runApp(WaslLinkUltimateApp(initialConfig: cfg, detectedTv: isTv));
 }
 
-class WaslLinkHomeApp extends StatefulWidget {
+class WaslLinkUltimateApp extends StatefulWidget {
   final WaslConfigStore initialConfig;
   final bool detectedTv;
 
-  const WaslLinkHomeApp({
+  const WaslLinkUltimateApp({
     super.key,
     required this.initialConfig,
     required this.detectedTv,
   });
 
   @override
-  State<WaslLinkHomeApp> createState() => _WaslLinkHomeAppState();
+  State<WaslLinkUltimateApp> createState() => _WaslLinkUltimateAppState();
 }
 
-class _WaslLinkHomeAppState extends State<WaslLinkHomeApp> {
+class _WaslLinkUltimateAppState extends State<WaslLinkUltimateApp> {
   late WaslConfigStore _cfg;
 
   @override
@@ -49,7 +53,7 @@ class _WaslLinkHomeAppState extends State<WaslLinkHomeApp> {
   void _refresh() => setState(() {});
 
   Widget _resolveHome() {
-    if (Platform.isWindows) {
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       return PcDashboard(config: _cfg, onConfigChanged: _refresh);
     }
     final useTv = _cfg.deviceMode == 'tv' ||
@@ -63,7 +67,7 @@ class _WaslLinkHomeAppState extends State<WaslLinkHomeApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'وصل لينك ألتيميت — WaslLink Ultimate v8.0',
+      title: 'وصل لينك ألتيميت — WaslLink v9.0',
       debugShowCheckedModeBanner: false,
       locale: const Locale('ar'),
       supportedLocales: const [Locale('ar'), Locale('en')],

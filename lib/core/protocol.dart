@@ -164,6 +164,7 @@ class DiscoveredDevice {
   final String deviceId;
   final String name;
   final String role;
+  final String os;
   final String ip;
   final int port;
   final DateTime lastSeen;
@@ -172,6 +173,7 @@ class DiscoveredDevice {
     required this.deviceId,
     required this.name,
     required this.role,
+    this.os = 'unknown',
     required this.ip,
     required this.port,
     required this.lastSeen,
@@ -183,4 +185,36 @@ class DiscoveredDevice {
 
   @override
   int get hashCode => deviceId.hashCode;
+}
+
+
+/// مساعد ذكي للتعرف على أنظمة التشغيل المختلفة عبر جميع الأجهزة
+class WaslOsHelper {
+  static String detectLocalOs(String role) {
+    if (role == 'tv') return 'android_tv';
+    if (const bool.fromEnvironment('dart.library.js_util')) return 'web';
+    try {
+      // ignore: avoid_relative_lib_imports
+      return _runtimeOs(role);
+    } catch (_) {
+      return role;
+    }
+  }
+
+  static String _runtimeOs(String role) => role == 'pc' ? 'desktop' : (role == 'tv' ? 'android_tv' : 'android');
+
+  static String label(String os) {
+    return switch (os) {
+      'windows' => 'Windows',
+      'linux' => 'Linux',
+      'macos' => 'macOS',
+      'android' => 'Android',
+      'android_tv' => 'Android TV',
+      'ios' => 'iOS',
+      'tv' => 'Android TV',
+      'pc' => 'Desktop PC',
+      'phone' => 'Smartphone',
+      _ => 'جهاز متصل',
+    };
+  }
 }

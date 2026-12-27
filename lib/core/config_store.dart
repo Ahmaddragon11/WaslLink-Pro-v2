@@ -62,6 +62,13 @@ class WaslConfigStore {
     String baseDir;
     if (Platform.isWindows) {
       baseDir = '${Platform.environment['APPDATA'] ?? Directory.current.path}${Platform.pathSeparator}WaslLink';
+    } else if (Platform.isMacOS) {
+      final home = Platform.environment['HOME'] ?? Directory.systemTemp.path;
+      baseDir = '$home/Library/Application Support/WaslLink';
+    } else if (Platform.isLinux) {
+      final xdg = Platform.environment['XDG_CONFIG_HOME'];
+      final home = Platform.environment['HOME'] ?? Directory.systemTemp.path;
+      baseDir = (xdg != null && xdg.isNotEmpty) ? '$xdg/wasllink' : '$home/.config/wasllink';
     } else {
       baseDir = Directory.systemTemp.parent.path;
       if (!Directory(baseDir).existsSync()) baseDir = Directory.systemTemp.path;

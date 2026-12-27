@@ -152,7 +152,7 @@ class _TvDashboardState extends State<TvDashboard> {
       case WaslProtocol.cmdPhoneFullBanner:
         await AndroidBridge.showFullScreenBanner(
           title: msg['title']?.toString() ?? 'تنبيه',
-          body: msg['body']?.toString() ?? msg['message']?.toString() ?? '',
+          body: msg['message']?.toString() ?? '',
           withSound: msg['urgent'] == true,
         );
         break;
@@ -313,13 +313,13 @@ class _TvDashboardState extends State<TvDashboard> {
             children: [
               Row(
                 children: [
-                  Icon(Icons.tv_rounded, size: 32, color: Theme.of(context).colorScheme.primary),
+                  const WaslBrandIcon(size: 40),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('وصل لينك ألتيميت — وضع التلفاز v8.0', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
+                        const Text('وصل لينك v9.0 — وضع التلفاز', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
                         Text(_lastAction, style: const TextStyle(fontSize: 12.5, color: WaslTheme.textSecondary)),
                       ],
                     ),
@@ -377,7 +377,7 @@ class _TvDashboardState extends State<TvDashboard> {
                                   spacing: 8,
                                   runSpacing: 8,
                                   children: _peers
-                                      .map((p) => StatusDotPill(label: '${p.peerName} (${p.peerRole})', active: true))
+                                      .map((p) => StatusDotPill(label: '${p.peerName} (${WaslOsHelper.label(p.peerOs)})', active: true))
                                       .toList(),
                                 ),
                         ),
